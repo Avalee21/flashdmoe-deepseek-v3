@@ -5,7 +5,7 @@ set -Eeuo pipefail
 # Usage: ./run.sh <gpu_count> [source_file]
 
 GPU_COUNT=${1:-2}
-SOURCE_FILE=${2:-src/cuda_impl/deepseek_moe.cu}
+SOURCE_FILE=${2:-src/cuda_impl/minimal_nvshmem_test.cu}
 
 # Check that GPU count is valid
 if ! [[ "$GPU_COUNT" =~ ^[1-8]$ ]]; then
@@ -26,8 +26,9 @@ rm -f bin/main.cu
 
 # Copy main source file
 cp "$SOURCE_FILE" bin/main.cu
+cp src/cuda_impl/nvshmem_setup.cuh bin/
 
 echo "Running $SOURCE_FILE with $GPU_COUNT GPU(s)..."
 
-modal run ../../scripts/modal_mpi_gpu.py::compile_and_run_cuda_${GPU_COUNT} \
-    --code-path week_11/DeepSeekMoE/bin/main.cu
+modal run ../../scripts/modal_mpi_gpu_nvshmem.py::compile_and_run_cuda_${GPU_COUNT} \
+    --code-path week_11/FlashDMoE_DeepSeek/bin/main.cu

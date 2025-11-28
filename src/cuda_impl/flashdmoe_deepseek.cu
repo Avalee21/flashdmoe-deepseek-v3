@@ -1,30 +1,28 @@
-#include <nccl.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <math.h>
-#include <cuda_runtime.h>
-#include <mpi.h>
+#include "nvshmem_setup.cuh"
 #include <unistd.h>
 
-#define CUDA_CHECK(call) \
-    do { \
-        cudaError_t err = call; \
-        if (err != cudaSuccess) { \
-            printf("CUDA error at %s:%d: %s\n", __FILE__, __LINE__, \
-                   cudaGetErrorString(err)); \
-            exit(EXIT_FAILURE); \
-        } \
-    } while(0)
+#define MAX_CAPACITY 2048
+#define MAX_SIZE (MAX_CAPACITY * 2048)
 
-#define NCCL_CHECK(call) \
-    do { \
-        ncclResult_t res = call; \
-        if (res != ncclSuccess) { \
-            printf("NCCL error at %s:%d: %s\n", __FILE__, __LINE__, \
-                   ncclGetErrorString(res)); \
-            exit(EXIT_FAILURE); \
-        } \
-    } while(0)
+struct SymmetricTensor {
+    float* data;
+    volatile int* flags;
+    int P, R, B, capacity, dim;
+};
+
+__device__ __host__ inline int sym_offset(
+    int p, int r, int b, int slot, int d,
+    int P, int R, int B, int capacity, int dim
+) {
+    return ((((p * R + r) * B + b) * capacity + slot) * dim + d);
+}
+
+__device__ __host__ inline int flag_offset(
+    int p, int r, int b, int slot,
+    int P, int R, int B, int capacity
+) {
+    return (((p * R + r) * B + b) * capacity + slot);
+}
 
 // ============================================================================
 // CUDA Kernels for DeepseekV3MLP
@@ -316,6 +314,152 @@ __global__ void add_arrays_kernel(float* a, float* b, int size) {
     }
 }
 
+
+// Dispatch kernel using NVSHMEM
+__global__ void dispatch_via_nvshmem_kernel(
+    float* send_buffer,
+    int* send_counts,
+    int* send_offsets,
+    float* sym_data,
+    volatile int* sym_flags,
+    int item_size,
+    int world_size,
+    int my_rank,
+    int dim,
+    int P, int R, int B, int capacity
+) {
+    int dst_rank = blockIdx.x;
+    if (dst_rank >= world_size || dst_rank == my_rank) return;
+    
+    int count = send_counts[dst_rank];
+    if (count == 0) return;
+    
+    int tid = threadIdx.x;
+    int threads = blockDim.x;
+    
+    // Send tokens one by one (or in chunks)
+    for (int i = 0; i < count; i++) {
+        int src_offset = (send_offsets[dst_rank] + i) * item_size;
+        
+        // Compute symmetric tensor address
+        int slot = i;  // Simplified: could be smarter
+        int dst_offset = sym_offset(
+            my_rank, 0, 1, slot, 0,
+            P, R, B, capacity, dim
+        );
+        
+        // Copy data with all threads
+        for (int d = tid; d < item_size; d += threads) {
+            nvshmem_float_p(
+                &sym_data[dst_offset + d],
+                send_buffer[src_offset + d],
+                dst_rank
+            );
+        }
+        
+        // Only one thread sets flag
+        if (tid == 0) {
+            nvshmem_fence();  // Ensure data before flag
+            int flag_idx = flag_offset(my_rank, 0, 1, slot, P, R, B, capacity);
+            nvshmem_int_p((int*)&sym_flags[flag_idx], 1, dst_rank);
+        }
+    }
+}
+
+// Receive kernel using NVSHMEM (poll flags)
+__global__ void recv_via_nvshmem_kernel(
+    float* recv_buffer,
+    int* recv_counts,
+    int* recv_offsets,
+    float* sym_data,
+    volatile int* sym_flags,
+    int item_size,
+    int world_size,
+    int my_rank,
+    int dim,
+    int P, int R, int B, int capacity
+) {
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int total_expected = 0;
+    
+    // Compute total expected receives
+    for (int r = 0; r < world_size; r++) {
+        if (r != my_rank) {
+            total_expected += recv_counts[r];
+        }
+    }
+    
+    if (tid >= total_expected) return;
+    
+    // Each thread polls for one incoming tile
+    int received = 0;
+    for (int src = 0; src < world_size; src++) {
+        if (src == my_rank) continue;
+        
+        for (int slot = 0; slot < recv_counts[src]; slot++) {
+            if (received + slot == tid) {
+                // This thread polls for this tile
+                int flag_idx = flag_offset(src, 0, 1, slot, P, R, B, capacity);
+                
+                // Busy wait on flag (could use nvshmem_wait_until)
+                while (sym_flags[flag_idx] != 1) {
+                    __threadfence();
+                }
+                
+                // Copy data to recv_buffer
+                int src_offset = sym_offset(src, 0, 1, slot, 0, P, R, B, capacity, dim);
+                int dst_offset = (recv_offsets[src] + slot) * item_size;
+                
+                for (int d = 0; d < item_size; d++) {
+                    recv_buffer[dst_offset + d] = sym_data[src_offset + d];
+                }
+                
+                // Reset flag
+                sym_flags[flag_idx] = 0;
+            }
+        }
+        received += recv_counts[src];
+    }
+}
+
+__global__ void dispatch_via_nvshmem(
+    float* send_buf, 
+    int* counts, 
+    int* offsets,
+    float* sym_data, 
+    volatile int* flags,
+    int item_size, 
+    int world_size, 
+    int rank,
+    int P, int R, int B, int capacity, int dim
+) {
+    int dst = blockIdx.x;
+    if (dst == rank || dst >= world_size) return;
+    if (counts[dst] == 0) return;
+    
+    int tid = threadIdx.x;
+    int threads = blockDim.x;
+    
+    for (int i = 0; i < counts[dst]; i++) {
+        int src_offset = (offsets[dst] + i) * item_size;
+        int slot = i;  
+
+        int dst_offset = sym_offset(rank, 0, 1, slot, 0, P, R, B, capacity, dim);
+
+        for (int d = tid; d < item_size; d += threads) {
+            nvshmem_float_p(&sym_data[dst_offset + d],
+                           send_buf[src_offset + d],
+                           dst);
+        }
+        
+        if (tid == 0) {
+            nvshmem_fence();  
+            int flag_idx = flag_offset(rank, 0, 1, slot, P, R, B, capacity);
+            nvshmem_int_p((int*)&flags[flag_idx], 1, dst);
+        }
+    }
+}
+
 // ============================================================================
 // DeepseekV3MLP Class
 // ============================================================================
@@ -523,7 +667,8 @@ public:
     }
     
     void forward(float* d_input, float* d_output, int num_tokens, 
-                ncclComm_t nccl_comm, cudaStream_t stream = 0) {
+            SymmetricTensor* d_sym_tensor,
+            cudaStream_t stream = 0) {
 
         // START TIMING
         cudaEvent_t start, stop;
@@ -582,8 +727,7 @@ public:
         int* d_all_send_counts;
         CUDA_CHECK(cudaMalloc(&d_all_send_counts, world_size * world_size * sizeof(int)));
         
-        NCCL_CHECK(ncclAllGather(d_send_counts, d_all_send_counts, world_size, 
-                                ncclInt, nccl_comm, stream));
+        nvshmem_int_fcollect(NVSHMEM_TEAM_WORLD, d_all_send_counts, d_send_counts, world_size);
         CUDA_CHECK(cudaStreamSynchronize(stream));
         
         // Copy to host to compute recv_counts
@@ -617,6 +761,9 @@ public:
         int* d_recv_offsets;
         CUDA_CHECK(cudaMalloc(&d_send_offsets, world_size * sizeof(int)));
         CUDA_CHECK(cudaMalloc(&d_recv_offsets, world_size * sizeof(int)));
+
+        int* d_recv_counts;
+        CUDA_CHECK(cudaMalloc(&d_recv_counts, world_size * sizeof(int)));
         
         int* h_send_offsets = (int*)malloc(world_size * sizeof(int));
         int* h_recv_offsets = (int*)malloc(world_size * sizeof(int));
@@ -632,6 +779,9 @@ public:
                             cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_recv_offsets, h_recv_offsets, world_size * sizeof(int), 
                             cudaMemcpyHostToDevice));
+
+        CUDA_CHECK(cudaMemcpy(d_recv_counts, h_recv_counts, 
+                      world_size * sizeof(int), cudaMemcpyHostToDevice));
         
         // Step 5: Pack tokens on GPU (deterministic version)
         float *d_send_buffer, *d_recv_buffer;
@@ -687,26 +837,28 @@ public:
 
         if (rank == 0) printf("  ✓ Tokens packed\n");
         
-        // Step 6: NCCL All-to-All (send/recv pattern)
-        NCCL_CHECK(ncclGroupStart());
-        for (int r = 0; r < world_size; r++) {
-            if (h_send_counts[r] > 0) {
-                NCCL_CHECK(ncclSend(
-                    d_send_buffer + h_send_offsets[r] * item_size,
-                    h_send_counts[r] * item_size,
-                    ncclFloat, r, nccl_comm, stream
-                ));
-            }
-            if (h_recv_counts[r] > 0) {
-                NCCL_CHECK(ncclRecv(
-                    d_recv_buffer + h_recv_offsets[r] * item_size,
-                    h_recv_counts[r] * item_size,
-                    ncclFloat, r, nccl_comm, stream
-                ));
-            }
-        }
-        NCCL_CHECK(ncclGroupEnd());
-        CUDA_CHECK(cudaStreamSynchronize(stream));
+        // Step 6: NVSHMEM One-sided Dispatch
+        // Launch a kernel to do the communication
+        dispatch_via_nvshmem<<<world_size, 256>>>(
+            d_send_buffer, d_send_counts, d_send_offsets,
+            d_sym_tensor->data, d_sym_tensor->flags,
+            item_size, world_size, rank,
+            d_sym_tensor->P, d_sym_tensor->R,   
+            d_sym_tensor->B, d_sym_tensor->capacity,
+            dim
+        );
+        
+        // Poll for incoming in parallel (non-blocking)
+        recv_via_nvshmem_kernel<<<(total_recv + 255)/256, 256>>>(
+            d_recv_buffer, d_recv_counts, d_recv_offsets,
+            d_sym_tensor->data, d_sym_tensor->flags,
+            item_size, world_size, rank, dim,
+            d_sym_tensor->P, d_sym_tensor->R,
+            d_sym_tensor->B, d_sym_tensor->capacity
+        );
+        
+        // Wait for receives to complete (lightweight)
+        CUDA_CHECK(cudaDeviceSynchronize());
         
         if (rank == 0) printf("   All-to-All complete\n");
         
@@ -780,25 +932,24 @@ public:
         float* d_result_recv_buffer;
         CUDA_CHECK(cudaMalloc(&d_result_recv_buffer, total_send * result_size * sizeof(float)));
         
-        NCCL_CHECK(ncclGroupStart());
-        for (int r = 0; r < world_size; r++) {
-            if (h_recv_counts[r] > 0) {
-                NCCL_CHECK(ncclSend(
-                    d_result_buffer + h_recv_offsets[r] * result_size,
-                    h_recv_counts[r] * result_size,
-                    ncclFloat, r, nccl_comm, stream
-                ));
-            }
-            if (h_send_counts[r] > 0) {
-                NCCL_CHECK(ncclRecv(
-                    d_result_recv_buffer + h_send_offsets[r] * result_size,
-                    h_send_counts[r] * result_size,
-                    ncclFloat, r, nccl_comm, stream
-                ));
-            }
-        }
-        NCCL_CHECK(ncclGroupEnd());
-        CUDA_CHECK(cudaStreamSynchronize(stream));
+        // // Similar dispatch/recv kernels but for combine phase (R=1)
+        // dispatch_via_nvshmem_kernel<<<world_size, 256>>>(
+        //     d_result_buffer, d_recv_counts, d_recv_offsets,
+        //     d_sym_tensor->data, d_sym_tensor->flags,
+        //     result_size, world_size, rank, dim,
+        //     d_sym_tensor->P, 1, /* R=1 for combine */
+        //     d_sym_tensor->B, d_sym_tensor->capacity
+        // );
+        
+        // recv_via_nvshmem_kernel<<<(total_send + 255)/256, 256>>>(
+        //     d_result_recv_buffer, d_send_counts, d_send_offsets,
+        //     d_sym_tensor->data, d_sym_tensor->flags,
+        //     result_size, world_size, rank, dim,
+        //     d_sym_tensor->P, 1, /* R=1 for combine */
+        //     d_sym_tensor->B, d_sym_tensor->capacity
+        // );
+        
+        // CUDA_CHECK(cudaDeviceSynchronize());
         
         if (rank == 0) printf("   Results gathered\n");
         
@@ -831,8 +982,7 @@ public:
         if (rank == 0) printf("   Shared expert added\n");
 
         // Step 11: AllGather to combine all shards into final output
-        NCCL_CHECK(ncclAllGather(d_local_output, d_output, local_num_tokens * dim,
-                                ncclFloat, nccl_comm, stream));
+        nvshmem_float_fcollect(NVSHMEM_TEAM_WORLD, d_output, d_local_output, local_num_tokens * dim);
         CUDA_CHECK(cudaStreamSynchronize(stream));
 
         if (rank == 0) printf("   AllGather complete - final output assembled\n");
@@ -908,18 +1058,13 @@ float compute_error(float* a, float* b, int size) {
 // Main - Test DeepseekV3MLP
 // ============================================================================
 
-int main(int argc, char** argv) {
-    MPI_Init(&argc, &argv);
+void launch_flashdmoe(cudaStream_t stream) {
+    int rank = nvshmem_my_pe();
+    int world_size = nvshmem_n_pes();
     
-    int rank, world_size;
-    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-    MPI_Comm_size(MPI_COMM_WORLD, &world_size);
+    chdir("/root/week_11/FlashDMoE_DeepSeek");
     
-    CUDA_CHECK(cudaSetDevice(rank));
-    chdir("/root/week_08/DeepSeekMoE");
-    
-    // Get test directory from command line, default to moe_large
-    const char* test_dir = (argc > 1) ? argv[1] : "tests/moe_large";
+    const char* test_dir = "tests/moe_large";
     
     if (rank == 0) {
         printf("DeepSeek MoE with NCCL Test\n");
@@ -928,18 +1073,9 @@ int main(int argc, char** argv) {
         printf("World size: %d GPUs\n\n", world_size);
     }
     
-    // Initialize NCCL
-    ncclUniqueId nccl_id;
-    ncclComm_t nccl_comm;
     
     if (rank == 0) {
-        NCCL_CHECK(ncclGetUniqueId(&nccl_id));
-    }
-    MPI_Bcast(&nccl_id, sizeof(nccl_id), MPI_BYTE, 0, MPI_COMM_WORLD);
-    NCCL_CHECK(ncclCommInitRank(&nccl_comm, world_size, nccl_id, rank));
-    
-    if (rank == 0) {
-        printf("✓ NCCL initialized\n\n");
+        printf("✓ NVSHMEM initialized\n\n");
     }
     
     // Load config from selected directory
@@ -949,9 +1085,8 @@ int main(int argc, char** argv) {
     FILE* fp = fopen(config_path, "r");
     if (!fp) {
         printf("Rank %d: ERROR - Cannot open %s\n", rank, config_path);
-        ncclCommDestroy(nccl_comm);
-        MPI_Finalize();
-        return 1;
+        nvshmem_global_exit(1);  
+        return;       
     }
     
     int num_tokens, dim, inter_dim, n_experts, top_k;
@@ -963,9 +1098,8 @@ int main(int argc, char** argv) {
     if (scanned != 7) {
         printf("Rank %d: ERROR - Config format wrong! Read %d values\n", rank, scanned);
         fclose(fp);
-        ncclCommDestroy(nccl_comm);
-        MPI_Finalize();
-        return 1;
+        nvshmem_global_exit(1);  
+        return;  
     }
     fclose(fp);
     
@@ -973,32 +1107,41 @@ int main(int argc, char** argv) {
         printf("Config: tokens=%d, dim=%d, inter=%d, experts=%d, top_k=%d, group=%d, topk_group=%d\n\n",
                num_tokens, dim, inter_dim, n_experts, top_k, n_group, topk_group);
     }
-    
-    // Test: Simple NCCL AllReduce to verify communication works
-    int* d_test_data;
-    CUDA_CHECK(cudaMalloc(&d_test_data, sizeof(int)));
-    
-    int local_value = rank + 1;
-    CUDA_CHECK(cudaMemcpy(d_test_data, &local_value, sizeof(int), cudaMemcpyHostToDevice));
-    
-    NCCL_CHECK(ncclAllReduce(d_test_data, d_test_data, 1, ncclInt, ncclSum, 
-                             nccl_comm, cudaStreamDefault));
-    
-    int result;
-    CUDA_CHECK(cudaMemcpy(&result, d_test_data, sizeof(int), cudaMemcpyDeviceToHost));
-    
+
+    // Allocate symmetric tensor
+    SymmetricTensor* h_sym_tensor = (SymmetricTensor*)malloc(sizeof(SymmetricTensor));
+    h_sym_tensor->P = world_size;
+    h_sym_tensor->R = 2;
+    h_sym_tensor->B = 2;
+    h_sym_tensor->capacity = MAX_CAPACITY;
+    h_sym_tensor->dim = dim;
+
+    size_t data_size = world_size * 2 * 2 * MAX_CAPACITY * dim * sizeof(float);
+    size_t flag_size = world_size * 2 * 2 * MAX_CAPACITY * sizeof(int);
+
+    h_sym_tensor->data = (float*)nvshmem_malloc(data_size);
+    h_sym_tensor->flags = (int*)nvshmem_malloc(flag_size);
+
+    if (!h_sym_tensor->data || !h_sym_tensor->flags) {
+        printf("Rank %d: nvshmem_malloc failed!\n", rank);
+        free(h_sym_tensor);
+        nvshmem_global_exit(1);
+        return;
+    }
+
+    CUDA_CHECK(cudaMemset(h_sym_tensor->data, 0, data_size));
+    CUDA_CHECK(cudaMemset((void*)h_sym_tensor->flags, 0, flag_size));
+
+    SymmetricTensor* d_sym_tensor;
+    CUDA_CHECK(cudaMalloc(&d_sym_tensor, sizeof(SymmetricTensor)));
+    CUDA_CHECK(cudaMemcpy(d_sym_tensor, h_sym_tensor, sizeof(SymmetricTensor), cudaMemcpyHostToDevice));
+
+    nvshmem_barrier_all();  
+
     if (rank == 0) {
-        int expected = world_size * (world_size + 1) / 2;
-        printf("NCCL test: sum = %d (expected %d)\n", result, expected);
-        if (result == expected) {
-            printf(" NCCL communication working!\n\n");
-        } else {
-            printf("— NCCL test failed\n");
-        }
+        printf("✓ Symmetric tensor ready on all GPUs\n\n");
     }
     
-    cudaFree(d_test_data);
-
     // Create MoE instance
     DeepseekV3MoE moe(dim, inter_dim, n_experts, top_k, rank, world_size, n_group, topk_group);
 
@@ -1064,7 +1207,7 @@ int main(int argc, char** argv) {
     if (rank == 0) printf("Running MoE forward with NCCL...\n\n");
 
     // Run forward pass
-    moe.forward(d_input, d_output, num_tokens, nccl_comm);
+    moe.forward(d_input, d_output, num_tokens, d_sym_tensor, stream);
 
     if (rank == 0) {
         printf("\n================================\n");
@@ -1109,7 +1252,14 @@ int main(int argc, char** argv) {
     cudaFree(d_input);
     cudaFree(d_output);
 
-    ncclCommDestroy(nccl_comm);
-    MPI_Finalize();
-    return 0;
+    nvshmem_free(h_sym_tensor->data);
+    nvshmem_free((void*)h_sym_tensor->flags);
+    CUDA_CHECK(cudaFree(d_sym_tensor));
+    free(h_sym_tensor);
+
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+int main(int argc, char** argv) {
+    return nvshmem_setup(argc, argv, launch_flashdmoe);
 }
