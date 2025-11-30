@@ -611,6 +611,11 @@ public:
         n_local_experts = n_experts / world_size;
         local_start = rank * n_local_experts;
         local_end = local_start + n_local_experts;
+
+        printf("DeepseekV3NaiveMoe created:\n");
+        printf("  rank: %d, world_size: %d\n", rank, world_size);
+        printf("  n_experts: %d, n_local_experts: %d\n", n_experts, n_local_experts);
+        printf("  local_start: %d, local_end: %d\n", local_start, local_end);
         
         experts = new DeepseekV3MLP*[n_local_experts];
         for (int i = 0; i < n_local_experts; i++) {
@@ -627,6 +632,12 @@ public:
     
     void load_expert_weights(int global_expert_id, float* w1, float* w2, float* w3) {
         int local_id = global_expert_id - local_start;
+
+        if (global_expert_id < 3 || (global_expert_id >= 32 && global_expert_id < 35)) {
+            printf("  load_expert_weights: global_id=%d, local_start=%d, local_id=%d, valid=%d\n",
+                global_expert_id, local_start, local_id, 
+                (local_id >= 0 && local_id < n_local_experts));
+        }
         if (local_id >= 0 && local_id < n_local_experts) {
             experts[local_id]->load_weights(w1, w2, w3);
         }
@@ -841,7 +852,26 @@ public:
         free(h_send_buffer);
 
         if (rank == 0) printf("  ✓ Tokens packed\n");
-        
+
+
+        if (rank == 0) {
+            printf("\n=== DEBUG: d_send_buffer AFTER PACKING ===\n");
+            printf("total_send: %d, item_size: %d\n", total_send, item_size);
+            
+            // Check first item in send_buffer
+            float h_send_check[10];
+            cudaMemcpy(h_send_check, d_send_buffer, 10*sizeof(float), cudaMemcpyDeviceToHost);
+            
+            printf("First item in send_buffer:\n");
+            printf("  token_idx: %.0f\n", h_send_check[0]);
+            printf("  expert_id: %.0f\n", h_send_check[1]);
+            printf("  weight: %.8f\n", h_send_check[2]);
+            printf("  data[0-4]: %.8f %.8f %.8f %.8f %.8f\n",
+                   h_send_check[3], h_send_check[4], h_send_check[5], 
+                   h_send_check[6], h_send_check[7]);
+            printf("Expected: token data from d_local_input\n");
+        }
+
         // Step 6: NVSHMEM communication from HOST (not device kernel)
         // Copy d_sym_tensor to host so we can access its fields
         SymmetricTensor h_sym_tensor_local;
@@ -901,7 +931,38 @@ public:
             }
         }
 
+        // Handle LOCAL tokens (tokens that stay on same GPU)
+        if (h_send_counts[rank] > 0 && h_recv_counts[rank] > 0) {
+            for (int i = 0; i < h_send_counts[rank]; i++) {
+                int src_offset = (h_send_offsets[rank] + i) * item_size;
+                int dst_offset = (h_recv_offsets[rank] + i) * item_size;
+                
+                CUDA_CHECK(cudaMemcpy(&d_recv_buffer[dst_offset],
+                                    &d_send_buffer[src_offset],
+                                    item_size * sizeof(float),
+                                    cudaMemcpyDeviceToDevice));
+            }
+        }
+
         if (rank == 0) printf("   All-to-All complete\n");
+
+        if (rank == 0) {
+            printf("\n=== DEBUG: d_recv_buffer AFTER ALL-TO-ALL ===\n");
+            printf("total_recv: %d, item_size: %d\n", total_recv, item_size);
+            
+            // Check first item in recv_buffer
+            float h_first_item[10];  // token_idx, expert_id, weight, + first 7 dims
+            cudaMemcpy(h_first_item, d_recv_buffer, 10*sizeof(float), cudaMemcpyDeviceToHost);
+            
+            printf("First item in recv_buffer:\n");
+            printf("  token_idx: %.0f\n", h_first_item[0]);
+            printf("  expert_id: %.0f\n", h_first_item[1]);
+            printf("  weight: %.8f\n", h_first_item[2]);
+            printf("  data[0-4]: %.8f %.8f %.8f %.8f %.8f\n",
+                   h_first_item[3], h_first_item[4], h_first_item[5], 
+                   h_first_item[6], h_first_item[7]);
+            printf("Expected data: NOT zeros!\n");
+        }
         
         // Step 7: Process local experts (PURE GPU - NO LOOPS)
         float* d_result_buffer;
@@ -911,6 +972,10 @@ public:
 
         for (int local_expert_id = 0; local_expert_id < experts_per_rank; local_expert_id++) {
             int global_expert_id = local_start + local_expert_id;
+
+            if (rank == 0 && local_expert_id == 0) {
+                printf("\n=== DEBUG: FIRST EXPERT (ID %d) ===\n", global_expert_id);
+            }
             
             // Find tokens for this expert (GPU kernel)
             int* d_token_indices;
@@ -930,6 +995,10 @@ public:
             int expert_token_count;
             CUDA_CHECK(cudaMemcpy(&expert_token_count, d_token_count, sizeof(int), 
                                 cudaMemcpyDeviceToHost));
+
+            if (rank == 0 && local_expert_id < 3) {  
+                printf("  Expert %d: processing %d tokens\n", global_expert_id, expert_token_count);
+            }
             
             if (expert_token_count == 0) {
                 cudaFree(d_token_indices);
@@ -947,12 +1016,40 @@ public:
                 d_recv_buffer, d_token_indices, d_expert_input,
                 expert_token_count, dim, item_size
             );
-            
+
+            if (rank == 0 && local_expert_id == 0 && expert_token_count > 0) {
+                CUDA_CHECK(cudaDeviceSynchronize());
+                
+                printf("\n=== DEBUG: EXPERT %d INPUT (first token) ===\n", global_expert_id);
+                float h_expert_in[5];
+                cudaMemcpy(h_expert_in, d_expert_input, 5*sizeof(float), cudaMemcpyDeviceToHost);
+                printf("First 5: %.8f %.8f %.8f %.8f %.8f\n",
+                       h_expert_in[0], h_expert_in[1], h_expert_in[2], 
+                       h_expert_in[3], h_expert_in[4]);
+                
+                // This should NOT be zeros! Should match the token input
+                printf("Expected: NOT zeros (should be actual token data)\n");
+            }
             // Process expert (batch)
             float* d_expert_output;
             CUDA_CHECK(cudaMalloc(&d_expert_output, expert_token_count * dim * sizeof(float)));
             routed_experts->experts[local_expert_id]->forward(d_expert_input, d_expert_output,
                                                             expert_token_count);
+
+            if (rank == 0 && local_expert_id == 0 && expert_token_count > 0) {
+                printf("\n=== DEBUG: EXPERT %d OUTPUT (first token) ===\n", global_expert_id);
+                float h_expert_out[5];
+                cudaMemcpy(h_expert_out, d_expert_output, 5*sizeof(float), cudaMemcpyDeviceToHost);
+                printf("First 5: %.8f %.8f %.8f %.8f %.8f\n",
+                       h_expert_out[0], h_expert_out[1], h_expert_out[2], 
+                       h_expert_out[3], h_expert_out[4]);
+                
+                // Also check the weight for this token
+                float h_recv_sample[3];
+                cudaMemcpy(h_recv_sample, d_recv_buffer, 3*sizeof(float), cudaMemcpyDeviceToHost);
+                printf("Token info: token_idx=%.0f, expert_id=%.0f, weight=%.8f\n",
+                       h_recv_sample[0], h_recv_sample[1], h_recv_sample[2]);
+            }                                                            
             
             // Apply weights and pack (GPU kernel - NO LOOP!)
             int apply_threads = 256;
@@ -1060,12 +1157,46 @@ public:
         );
         // CUDA_CHECK(cudaDeviceSynchronize());
 
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        // Debug: Show d_local_output from ALL ranks before adding shared expert
+        printf("\n=== DEBUG: d_local_output BEFORE SHARED (Rank %d) ===\n", rank);
+        printf("token_offset: %d, local_num_tokens: %d\n", token_offset, local_num_tokens);
+
+        float h_before_shared[5];
+        cudaMemcpy(h_before_shared, d_local_output, 5*sizeof(float), cudaMemcpyDeviceToHost);
+        printf("First 5 (local token 0): %.8f %.8f %.8f %.8f %.8f\n",
+            h_before_shared[0], h_before_shared[1], h_before_shared[2], 
+            h_before_shared[3], h_before_shared[4]);
+
+        if (rank == 0) {
+            printf("Expected (global token 0): 0.00064688 0.04800993 -0.05330145 0.00671095 -0.06290989\n");
+        }
+
         if (rank == 0) printf("   Routed results accumulated\n");
 
         // Step 10: Add shared expert (on LOCAL shard)
         float* d_shared_output;
         CUDA_CHECK(cudaMalloc(&d_shared_output, local_num_tokens * dim * sizeof(float)));
         shared_experts->forward(d_local_input, d_shared_output, local_num_tokens);
+
+        // Show shared expert output from BOTH ranks
+        printf("\n=== DEBUG: SHARED EXPERT OUTPUT (Rank %d) ===\n", rank);
+        float h_shared[5];
+        cudaMemcpy(h_shared, d_shared_output, 5*sizeof(float), cudaMemcpyDeviceToHost);
+        printf("First 5 (local token 0): %.8f %.8f %.8f %.8f %.8f\n",
+               h_shared[0], h_shared[1], h_shared[2], h_shared[3], h_shared[4]);
+        
+        // Check for NaN/Inf
+        for (int i = 0; i < 5; i++) {
+            if (isnan(h_shared[i]) || isinf(h_shared[i])) {
+                printf("WARNING: h_shared[%d] is NaN or Inf!\n", i);
+            }
+        }
+        
+        if (rank == 0) {
+            printf("Expected (global token 0): 0.13286305 -0.04227249 -0.02631928 0.13438291 -0.01979973\n");
+        }
 
         // Add shared expert output on GPU
         int add_size = local_num_tokens * dim;
@@ -1078,11 +1209,73 @@ public:
 
         if (rank == 0) printf("   Shared expert added\n");
 
+        printf("\n=== DEBUG: d_local_output AFTER SHARED (Rank %d) ===\n", rank);
+        float h_after_shared[5];
+        cudaMemcpy(h_after_shared, d_local_output, 5*sizeof(float), cudaMemcpyDeviceToHost);
+        printf("First 5 (local token 0): %.8f %.8f %.8f %.8f %.8f\n",
+               h_after_shared[0], h_after_shared[1], h_after_shared[2], 
+               h_after_shared[3], h_after_shared[4]);
+        
+        if (rank == 0) {
+            printf("Expected (global token 0): 0.13350993 0.00573745 -0.07962073 0.14109387 -0.08270963\n");
+        }
+
+
         // Step 11: AllGather to combine all shards into final output
         nvshmem_float_fcollect(NVSHMEM_TEAM_WORLD, d_output, d_local_output, local_num_tokens * dim);
         CUDA_CHECK(cudaStreamSynchronize(stream));
 
         if (rank == 0) printf("   AllGather complete - final output assembled\n");
+
+        // if (rank == 0) {
+        //     float h_gathered[5];
+        //     cudaMemcpy(h_gathered, d_output, 5*sizeof(float), cudaMemcpyDeviceToHost);
+        //     printf("\n=== AFTER ALLGATHER (final output) ===\n");
+        //     printf("First 5: %.8f %.8f %.8f %.8f %.8f\n",
+        //         h_gathered[0], h_gathered[1], h_gathered[2], h_gathered[3], h_gathered[4]);
+        //     printf("Expected: 0.13350993 0.00573745 -0.07962073 0.14109387 -0.08270963\n");
+        // }
+
+        if (rank == 0) {
+            printf("\n=== DETAILED ALLGATHER CHECK ===\n");
+            
+            // Check tokens at boundaries
+            int check_indices[] = {0, 1, 100, 16383, 16384, 16385, 32767};
+            
+            for (int i = 0; i < 7; i++) {
+                int token_idx = check_indices[i];
+                if (token_idx >= num_tokens) continue;
+                
+                float h_token[5];
+                cudaMemcpy(h_token, d_output + token_idx * dim, 5*sizeof(float), 
+                        cudaMemcpyDeviceToHost);
+                printf("Token %d: %.6f %.6f %.6f %.6f %.6f\n",
+                    token_idx, h_token[0], h_token[1], h_token[2], h_token[3], h_token[4]);
+            }
+        }
+
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        float h_first_token[5];
+        float h_token_16384[5];
+
+        // Check token 0 (should be in first 16384 tokens)
+        cudaMemcpy(h_first_token, d_output, 5*sizeof(float), cudaMemcpyDeviceToHost);
+
+        // Check token 16384 (should be in second 16384 tokens)
+        cudaMemcpy(h_token_16384, d_output + 16384 * dim, 5*sizeof(float), cudaMemcpyDeviceToHost);
+
+        printf("\n=== AFTER ALLGATHER (Rank %d) ===\n", rank);
+        printf("Token 0 (first 5): %.8f %.8f %.8f %.8f %.8f\n",
+            h_first_token[0], h_first_token[1], h_first_token[2], 
+            h_first_token[3], h_first_token[4]);
+        printf("Token 16384 (first 5): %.8f %.8f %.8f %.8f %.8f\n",
+            h_token_16384[0], h_token_16384[1], h_token_16384[2], 
+            h_token_16384[3], h_token_16384[4]);
+
+        if (rank == 0) {
+            printf("Expected token 0: 0.13350993 0.00573745 -0.07962073 0.14109387 -0.08270963\n");
+        }
 
         // END TIMING
         CUDA_CHECK(cudaEventRecord(stop, stream));
@@ -1256,6 +1449,10 @@ void launch_flashdmoe(cudaStream_t stream) {
     // Create MoE instance
     DeepseekV3MoE moe(dim, inter_dim, n_experts, top_k, rank, world_size, n_group, topk_group);
 
+    printf("Rank %d: MoE created\n", rank);
+    printf("  n_experts: %d\n", n_experts);
+    printf("  Expected local_start: %d\n", rank * (n_experts / world_size));
+    printf("  Expected n_local_experts: %d\n", n_experts / world_size);
     // Load gate weights
     int rows, cols;
     char filename[512];
@@ -1284,6 +1481,13 @@ void launch_flashdmoe(cudaStream_t stream) {
         float* w3 = load_array(filename, &rows, &cols);
 
         moe.routed_experts->load_expert_weights(global_id, w1, w2, w3);
+
+        if (i == 0) {  // Check first expert on each GPU
+            printf("Rank %d: Loaded expert %d weights\n", rank, global_id);
+            printf("  gate_proj[0,0]: %.8f\n", w1[0]);
+            printf("  down_proj[0,0]: %.8f\n", w2[0]);
+            printf("  up_proj[0,0]: %.8f\n", w3[0]);
+        }
         
         free(w1);
         free(w2);
@@ -1351,7 +1555,39 @@ void launch_flashdmoe(cudaStream_t stream) {
         
         float max_error = compute_error(h_output, h_expected, num_tokens * dim);
         printf("Max error: %.8f\n", max_error);
-        
+
+        // Find which token has the max error
+        float worst_error = 0.0f;
+        int worst_token = -1;
+        int worst_dim = -1;
+
+        for (int i = 0; i < num_tokens * dim; i++) {
+            float err = fabsf(h_output[i] - h_expected[i]);
+            if (err > worst_error) {
+                worst_error = err;
+                worst_token = i / dim;
+                worst_dim = i % dim;
+            }
+        }
+
+        printf("\nWorst error location:\n");
+        printf("  Token %d, dimension %d\n", worst_token, worst_dim);
+        printf("  Computed: %.8f\n", h_output[worst_token * dim + worst_dim]);
+        printf("  Expected: %.8f\n", h_expected[worst_token * dim + worst_dim]);
+        printf("  Error: %.8f\n", worst_error);
+
+        // Check full token with worst error
+        printf("\nFull token %d (first 5 dims):\n", worst_token);
+        printf("  Computed: ");
+        for (int d = 0; d < 5; d++) {
+            printf("%.6f ", h_output[worst_token * dim + d]);
+        }
+        printf("\n  Expected: ");
+        for (int d = 0; d < 5; d++) {
+            printf("%.6f ", h_expected[worst_token * dim + d]);
+        }
+        printf("\n");
+
         if (max_error < 1e-4) {
             printf("\n PASS: NVSHMEM MoE matches PyTorch! \n");
         } else {
