@@ -863,7 +863,7 @@ public:
                 int dst_offset = sym_offset(rank, 0, 1, slot, 0,
                                             h_sym_tensor_local.P, h_sym_tensor_local.R,
                                             h_sym_tensor_local.B, h_sym_tensor_local.capacity,
-                                            dim);
+                                            h_sym_tensor_local.dim);
                 
                 nvshmem_float_put(&h_sym_tensor_local.data[dst_offset],
                   &h_send_buffer_nvshmem[src_offset],
@@ -891,7 +891,7 @@ public:
                 int src_offset = sym_offset(src, 0, 1, i, 0,
                                             h_sym_tensor_local.P, h_sym_tensor_local.R,
                                             h_sym_tensor_local.B, h_sym_tensor_local.capacity,
-                                            dim);
+                                            h_sym_tensor_local.dim);
                 int dst_offset = (h_recv_offsets[src] + i) * item_size;
                 
                 CUDA_CHECK(cudaMemcpy(&d_recv_buffer[dst_offset],
@@ -972,27 +972,83 @@ public:
         // Step 8: All-to-All to return results (reverse)
         float* d_result_recv_buffer;
         CUDA_CHECK(cudaMalloc(&d_result_recv_buffer, total_send * result_size * sizeof(float)));
-        
-        // // Similar dispatch/recv kernels but for combine phase (R=1)
-        // dispatch_via_nvshmem_kernel<<<world_size, 256>>>(
-        //     d_result_buffer, d_recv_counts, d_recv_offsets,
-        //     d_sym_tensor->data, d_sym_tensor->flags,
-        //     result_size, world_size, rank, dim,
-        //     d_sym_tensor->P, 1, /* R=1 for combine */
-        //     d_sym_tensor->B, d_sym_tensor->capacity
-        // );
-        
-        // recv_via_nvshmem_kernel<<<(total_send + 255)/256, 256>>>(
-        //     d_result_recv_buffer, d_send_counts, d_send_offsets,
-        //     d_sym_tensor->data, d_sym_tensor->flags,
-        //     result_size, world_size, rank, dim,
-        //     d_sym_tensor->P, 1, /* R=1 for combine */
-        //     d_sym_tensor->B, d_sym_tensor->capacity
-        // );
-        
-        // CUDA_CHECK(cudaDeviceSynchronize());
-        
-        if (rank == 0) printf("   Results gathered\n");
+
+        if (rank == 0) printf("   Starting return communication...\n");
+
+        // Copy result_buffer to host for NVSHMEM puts
+        float* h_result_buffer = (float*)malloc(total_recv * result_size * sizeof(float));
+        CUDA_CHECK(cudaMemcpy(h_result_buffer, d_result_buffer, 
+                            total_recv * result_size * sizeof(float), 
+                            cudaMemcpyDeviceToHost));
+
+        // RETURN PHASE: Send results BACK to originating ranks
+        // Key insight: In return phase, counts/offsets are SWAPPED
+        // - You received h_recv_counts[dst] items FROM dst in forward phase
+        // - Now you send h_recv_counts[dst] results BACK TO dst
+        for (int dst = 0; dst < world_size; dst++) {
+            if (dst == rank || h_recv_counts[dst] == 0) continue;
+            
+            for (int i = 0; i < h_recv_counts[dst]; i++) {
+                int src_offset = (h_recv_offsets[dst] + i) * result_size;
+                int slot = i;
+                
+                int dst_offset = sym_offset(rank, 1, 0, slot, 0,
+                                            h_sym_tensor_local.P, h_sym_tensor_local.R,
+                                            h_sym_tensor_local.B, h_sym_tensor_local.capacity,
+                                            h_sym_tensor_local.dim);  // Use the struct's dim!
+
+                nvshmem_float_put(&h_sym_tensor_local.data[dst_offset],
+                                &h_result_buffer[src_offset],
+                                result_size,  // Still transfer result_size elements
+                                dst);
+
+                int flag_idx = flag_offset(rank, 1, 0, slot,
+                                        h_sym_tensor_local.P, h_sym_tensor_local.R,
+                                        h_sym_tensor_local.B, h_sym_tensor_local.capacity);
+                nvshmem_int_p((int*)&h_sym_tensor_local.flags[flag_idx], 1, dst);
+            }
+        }
+        nvshmem_fence();
+        free(h_result_buffer);
+
+        nvshmem_barrier_all();
+
+        // RECEIVE results back from other ranks
+        // Key insight: In return phase, you RECEIVE from ranks you SENT TO
+        // - You sent h_send_counts[src] items TO src in forward phase
+        // - Now you receive h_send_counts[src] results BACK FROM src
+        for (int src = 0; src < world_size; src++) {
+            if (src == rank || h_send_counts[src] == 0) continue;
+            
+            for (int i = 0; i < h_send_counts[src]; i++) {
+                int src_offset = sym_offset(src, 1, 0, i, 0,
+                                        h_sym_tensor_local.P, h_sym_tensor_local.R,
+                                        h_sym_tensor_local.B, h_sym_tensor_local.capacity,
+                                        h_sym_tensor_local.dim);
+                int dst_offset = (h_send_offsets[src] + i) * result_size;
+                
+                CUDA_CHECK(cudaMemcpy(&d_result_recv_buffer[dst_offset],
+                                    &h_sym_tensor_local.data[src_offset],
+                                    result_size * sizeof(float),
+                                    cudaMemcpyDeviceToDevice));
+            }
+        }
+
+        // Handle LOCAL tokens (tokens that stayed on same GPU)
+        // These don't go through NVSHMEM, so copy them directly
+        if (h_send_counts[rank] > 0 && h_recv_counts[rank] > 0) {
+            for (int i = 0; i < h_send_counts[rank]; i++) {
+                int src_offset = (h_recv_offsets[rank] + i) * result_size;
+                int dst_offset = (h_send_offsets[rank] + i) * result_size;
+                
+                CUDA_CHECK(cudaMemcpy(&d_result_recv_buffer[dst_offset],
+                                    &d_result_buffer[src_offset],
+                                    result_size * sizeof(float),
+                                    cudaMemcpyDeviceToDevice));
+            }
+        }
+
+        if (rank == 0) printf("   Return communication complete\n");
         
         // Step 9: Accumulate routed results into LOCAL output
         CUDA_CHECK(cudaMemset(d_local_output, 0, local_num_tokens * dim * sizeof(float)));
@@ -1159,9 +1215,10 @@ void launch_flashdmoe(cudaStream_t stream) {
     h_sym_tensor->R = 2;
     h_sym_tensor->B = 2;
     h_sym_tensor->capacity = MAX_CAPACITY;
-    h_sym_tensor->dim = dim;
+    int max_element_size = 3 + dim;
+    h_sym_tensor->dim = max_element_size;
 
-    size_t data_size = world_size * 2 * 2 * MAX_CAPACITY * dim * sizeof(float);
+    size_t data_size = world_size * 2 * 2 * MAX_CAPACITY * max_element_size * sizeof(float);
     size_t flag_size = world_size * 2 * 2 * MAX_CAPACITY * sizeof(int);
 
     h_sym_tensor->data = (float*)nvshmem_malloc(data_size);
