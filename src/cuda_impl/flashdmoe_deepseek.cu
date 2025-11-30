@@ -865,14 +865,10 @@ public:
                                             h_sym_tensor_local.B, h_sym_tensor_local.capacity,
                                             dim);
                 
-                // Put data to remote PE's symmetric memory
-                for (int d = 0; d < item_size; d++) {
-                    nvshmem_float_p(&h_sym_tensor_local.data[dst_offset + d],
-                                h_send_buffer_nvshmem[src_offset + d],
-                                dst);
-                }
-                
-                nvshmem_fence();
+                nvshmem_float_put(&h_sym_tensor_local.data[dst_offset],
+                  &h_send_buffer_nvshmem[src_offset],
+                  item_size,  // number of elements
+                  dst);
                 
                 // Set flag
                 int flag_idx = flag_offset(rank, 0, 1, slot,
@@ -881,6 +877,7 @@ public:
                 nvshmem_int_p((int*)&h_sym_tensor_local.flags[flag_idx], 1, dst);
             }
         }
+        nvshmem_fence();
 
         free(h_send_buffer_nvshmem);
 
