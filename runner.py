@@ -1,14 +1,10 @@
 import modal
 
-NDEVICES = 2
-
 NVSHMEM_VERSION = "3.4.5-0"
 NVSHMEM_PREFIX = "/opt/nvshmem"
 
 image = (
     modal.Image.from_registry(
-        #"nvidia/cuda:12.9.0-devel-ubuntu24.04",
-        #add_python="3.11",
         "nvcr.io/nvidia/pytorch:25.06-py3"
     )
     .apt_install(
@@ -50,7 +46,7 @@ image = (
                 f"-DNVSHMEM_BUILD_EXAMPLES=0 "
                 f"-DNVSHMEM_BUILD_PACKAGES=0 "
                 f"-DNVSHMEM_BUILD_PYTHON_LIB=OFF "
-                f"-DCUDA_ARCHITECTURES=90 && "
+                f"-DCUDA_ARCHITECTURES=80 && "
                 # build and install
                 "cmake --build build -j && "
                 "cmake --install build"
@@ -64,8 +60,40 @@ image = (
 app = modal.App("nvshmem2")
 
 
-@app.function(gpu=f"H100:{NDEVICES}", image=image)
-def run(code_path: str):
+@app.function(gpu="A100-40GB:1", image=image, timeout=600)
+def run_1(code_path: str):
+    _run_nvshmem(code_path, 1)
+
+@app.function(gpu="A100-40GB:2", image=image, timeout=600)
+def run_2(code_path: str):
+    _run_nvshmem(code_path, 2)
+
+@app.function(gpu="A100-40GB:3", image=image, timeout=600)
+def run_3(code_path: str):
+    _run_nvshmem(code_path, 3)
+
+@app.function(gpu="A100-40GB:4", image=image, timeout=600)
+def run_4(code_path: str):
+    _run_nvshmem(code_path, 4)
+
+@app.function(gpu="A100-40GB:5", image=image, timeout=600)
+def run_5(code_path: str):
+    _run_nvshmem(code_path, 5)
+
+@app.function(gpu="A100-40GB:6", image=image, timeout=600)
+def run_6(code_path: str):
+    _run_nvshmem(code_path, 6)
+
+@app.function(gpu="A100-40GB:7", image=image, timeout=600)
+def run_7(code_path: str):
+    _run_nvshmem(code_path, 7)
+
+@app.function(gpu="A100-40GB:8", image=image, timeout=600)
+def run_8(code_path: str):
+    _run_nvshmem(code_path, 8)
+
+
+def _run_nvshmem(code_path: str, ndevices: int):
     import os
     import subprocess
     import threading
@@ -73,6 +101,7 @@ def run(code_path: str):
 
     sys.path.insert(0, "/workspace")
     os.chdir("/workspace")
+    
     from monitor_gpu import monitor_gpu_utilization
 
     monitor_thread = threading.Thread(target=monitor_gpu_utilization, args=(5,), daemon=True)
@@ -90,6 +119,8 @@ def run(code_path: str):
     os.environ["OMPI_MCA_btl_vader_single_copy_mechanism"] = "none"
     os.environ["C10D_ENABLE_UCC_BACKEND"] = "0"
     os.environ["TORCH_UCC_DISABLE"] = "1"
+    os.environ["NVSHMEM_DISABLE_CUDA_VMM"] = "1" 
+    os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in range(ndevices))
 
     old_ld = os.environ.get("LD_LIBRARY_PATH", "")
     hpcx_prefix = "/opt/hpcx/ucx/lib:/opt/hpcx/ucc/lib"
@@ -106,7 +137,7 @@ def run(code_path: str):
             "-rdc=true",
             "-ccbin",
             "mpicxx",
-            "-arch=sm_90",  # H100
+            "-arch=sm_80",  # A100
             "-I",
             f"{nvshmem_home}/include",
             code_path,
@@ -128,7 +159,7 @@ def run(code_path: str):
         run_cmd = [
             "mpirun",
             "-mca", "btl_vader_single_copy_mechanism", "none",
-            "-np", f"{NDEVICES}",   # number of PEs (processes)
+            "-np", str(ndevices), 
             "./output",
         ]
 
@@ -136,6 +167,6 @@ def run(code_path: str):
         print(" ".join(run_cmd))
         subprocess.run(run_cmd, check=True)
     elif ".py" in code_path:
-        subprocess.run(["torchrun", "--nproc-per-node", f"{NDEVICES}" ,"torch_triton_interop.py"], check=True)
+        subprocess.run(["torchrun", "--nproc-per-node", str(ndevices), "torch_triton_interop.py"], check=True)
     else:
         exit(1)
