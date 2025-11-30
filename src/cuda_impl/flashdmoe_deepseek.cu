@@ -1111,7 +1111,7 @@ void launch_flashdmoe(cudaStream_t stream) {
     const char* test_dir = "tests/moe_large";
     
     if (rank == 0) {
-        printf("DeepSeek MoE with NCCL Test\n");
+        printf("DeepSeek MoE with NVSHMEM Test\n");
         printf("===========================\n");
         printf("Test directory: %s\n", test_dir);
         printf("World size: %d GPUs\n\n", world_size);
@@ -1267,14 +1267,14 @@ void launch_flashdmoe(cudaStream_t stream) {
     CUDA_CHECK(cudaMemcpy(d_input, h_input, num_tokens * dim * sizeof(float), 
                         cudaMemcpyHostToDevice));
 
-    if (rank == 0) printf("Running MoE forward with NCCL...\n\n");
+    if (rank == 0) printf("Running MoE forward with NVSHMEM...\n\n");
 
     // Run forward pass
     moe.forward(d_input, d_output, num_tokens, d_sym_tensor, stream);
 
     if (rank == 0) {
         printf("\n================================\n");
-        printf(" NCCL MoE FORWARD COMPLETE!\n");
+        printf(" NVSHMEM MoE FORWARD COMPLETE!\n");
         printf("================================\n");
     }
 
@@ -1299,7 +1299,7 @@ void launch_flashdmoe(cudaStream_t stream) {
         printf("Max error: %.8f\n", max_error);
         
         if (max_error < 1e-4) {
-            printf("\n PASS: NCCL MoE matches PyTorch! \n");
+            printf("\n PASS: NVSHMEM MoE matches PyTorch! \n");
         } else {
             printf("\nError too large (expected < 1e-4)\n");
             printf("This is likely due to CPU-GPU copy inefficiencies.\n");
