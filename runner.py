@@ -1,6 +1,6 @@
 import modal
 
-NDEVICES = 3
+NDEVICES = 2
 
 NVSHMEM_VERSION = "3.4.5-0"
 NVSHMEM_PREFIX = "/opt/nvshmem"
