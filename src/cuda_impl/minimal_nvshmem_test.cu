@@ -1,8 +1,11 @@
 #include "nvshmem_setup.cuh"
+#include <unistd.h>
 
 void launch_minimal_test(cudaStream_t stream) {
     int rank = nvshmem_my_pe();
     int world_size = nvshmem_n_pes();
+
+    chdir("/workspace");
     
     printf("Rank %d of %d: NVSHMEM initialized\n", rank, world_size);
     

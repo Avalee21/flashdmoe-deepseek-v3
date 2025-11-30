@@ -30,5 +30,4 @@ cp src/cuda_impl/nvshmem_setup.cuh bin/
 
 echo "Running $SOURCE_FILE with $GPU_COUNT GPU(s)..."
 
-modal run ../../scripts/modal_mpi_gpu_nvshmem.py::compile_and_run_cuda_${GPU_COUNT} \
-    --code-path week_11/FlashDMoE_DeepSeek/bin/main.cu
+modal run runner.py --code-path /workspace/bin/main.cu
