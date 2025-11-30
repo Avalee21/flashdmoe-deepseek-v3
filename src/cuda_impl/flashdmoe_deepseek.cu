@@ -314,8 +314,13 @@ __global__ void add_arrays_kernel(float* a, float* b, int size) {
     }
 }
 
+__global__ void init_symmetric_memory(float* data, int* flags, int data_size, int flag_size) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < data_size) data[idx] = 0.0f;
+    if (idx < flag_size) flags[idx] = 0;
+}
 
-// Dispatch kernel using NVSHMEM
+
 __global__ void dispatch_via_nvshmem_kernel(
     float* send_buffer,
     int* send_counts,
@@ -334,32 +339,26 @@ __global__ void dispatch_via_nvshmem_kernel(
     int count = send_counts[dst_rank];
     if (count == 0) return;
     
-    int tid = threadIdx.x;
-    int threads = blockDim.x;
-    
-    // Send tokens one by one (or in chunks)
+    // Use bulk transfer instead of element-by-element
     for (int i = 0; i < count; i++) {
         int src_offset = (send_offsets[dst_rank] + i) * item_size;
+        int slot = i;
         
-        // Compute symmetric tensor address
-        int slot = i;  // Simplified: could be smarter
-        int dst_offset = sym_offset(
-            my_rank, 0, 1, slot, 0,
-            P, R, B, capacity, dim
-        );
-        
-        // Copy data with all threads
-        for (int d = tid; d < item_size; d += threads) {
-            nvshmem_float_p(
-                &sym_data[dst_offset + d],
-                send_buffer[src_offset + d],
-                dst_rank
-            );
+        if (slot >= capacity) {
+            if (threadIdx.x == 0) {
+                printf("Rank %d: ERROR - slot %d exceeds capacity %d!\n", my_rank, slot, capacity);
+            }
+            return;
         }
         
-        // Only one thread sets flag
-        if (tid == 0) {
-            nvshmem_fence();  // Ensure data before flag
+        int dst_offset = sym_offset(my_rank, 0, 1, slot, 0, P, R, B, capacity, dim);
+        
+        // Bulk transfer entire item
+        if (threadIdx.x == 0) {
+            nvshmem_float_put_nbi(&sym_data[dst_offset], &send_buffer[src_offset], 
+                                  item_size, dst_rank);
+            nvshmem_fence();
+            
             int flag_idx = flag_offset(my_rank, 0, 1, slot, P, R, B, capacity);
             nvshmem_int_p((int*)&sym_flags[flag_idx], 1, dst_rank);
         }
@@ -444,7 +443,7 @@ __global__ void dispatch_via_nvshmem(
         int src_offset = (offsets[dst] + i) * item_size;
         int slot = i;  
 
-        int dst_offset = sym_offset(rank, 0, 1, slot, 0, P, R, B, capacity, dim);
+        int dst_offset = sym_offset(rank, 0, 0, slot, 0, P, R, B, capacity, dim);
 
         for (int d = tid; d < item_size; d += threads) {
             nvshmem_float_p(&sym_data[dst_offset + d],
@@ -843,29 +842,68 @@ public:
 
         if (rank == 0) printf("  ✓ Tokens packed\n");
         
-        // Step 6: NVSHMEM One-sided Dispatch
-        // Launch a kernel to do the communication
-        dispatch_via_nvshmem<<<world_size, 256>>>(
-            d_send_buffer, d_send_counts, d_send_offsets,
-            d_sym_tensor->data, d_sym_tensor->flags,
-            item_size, world_size, rank,
-            d_sym_tensor->P, d_sym_tensor->R,   
-            d_sym_tensor->B, d_sym_tensor->capacity,
-            dim
-        );
-        
-        // Poll for incoming in parallel (non-blocking)
-        recv_via_nvshmem_kernel<<<(total_recv + 255)/256, 256>>>(
-            d_recv_buffer, d_recv_counts, d_recv_offsets,
-            d_sym_tensor->data, d_sym_tensor->flags,
-            item_size, world_size, rank, dim,
-            d_sym_tensor->P, d_sym_tensor->R,
-            d_sym_tensor->B, d_sym_tensor->capacity
-        );
-        
-        // Wait for receives to complete (lightweight)
-        CUDA_CHECK(cudaDeviceSynchronize());
-        
+        // Step 6: NVSHMEM communication from HOST (not device kernel)
+        // Copy d_sym_tensor to host so we can access its fields
+        SymmetricTensor h_sym_tensor_local;
+        CUDA_CHECK(cudaMemcpy(&h_sym_tensor_local, d_sym_tensor, sizeof(SymmetricTensor), 
+                            cudaMemcpyDeviceToHost));
+
+        float* h_send_buffer_nvshmem = (float*)malloc(total_send * item_size * sizeof(float));
+        CUDA_CHECK(cudaMemcpy(h_send_buffer_nvshmem, d_send_buffer, total_send * item_size * sizeof(float),
+                            cudaMemcpyDeviceToHost));
+
+        // Do NVSHMEM puts from host
+        for (int dst = 0; dst < world_size; dst++) {
+            if (dst == rank || h_send_counts[dst] == 0) continue;
+            
+            for (int i = 0; i < h_send_counts[dst]; i++) {
+                int src_offset = (h_send_offsets[dst] + i) * item_size;
+                int slot = i;
+                
+                int dst_offset = sym_offset(rank, 0, 1, slot, 0,
+                                            h_sym_tensor_local.P, h_sym_tensor_local.R,
+                                            h_sym_tensor_local.B, h_sym_tensor_local.capacity,
+                                            dim);
+                
+                // Put data to remote PE's symmetric memory
+                for (int d = 0; d < item_size; d++) {
+                    nvshmem_float_p(&h_sym_tensor_local.data[dst_offset + d],
+                                h_send_buffer_nvshmem[src_offset + d],
+                                dst);
+                }
+                
+                nvshmem_fence();
+                
+                // Set flag
+                int flag_idx = flag_offset(rank, 0, 1, slot,
+                                        h_sym_tensor_local.P, h_sym_tensor_local.R,
+                                        h_sym_tensor_local.B, h_sym_tensor_local.capacity);
+                nvshmem_int_p((int*)&h_sym_tensor_local.flags[flag_idx], 1, dst);
+            }
+        }
+
+        free(h_send_buffer_nvshmem);
+
+        nvshmem_barrier_all();
+
+        // Copy received data from symmetric memory
+        for (int src = 0; src < world_size; src++) {
+            if (src == rank || h_recv_counts[src] == 0) continue;
+            
+            for (int i = 0; i < h_recv_counts[src]; i++) {
+                int src_offset = sym_offset(src, 0, 1, i, 0,
+                                            h_sym_tensor_local.P, h_sym_tensor_local.R,
+                                            h_sym_tensor_local.B, h_sym_tensor_local.capacity,
+                                            dim);
+                int dst_offset = (h_recv_offsets[src] + i) * item_size;
+                
+                CUDA_CHECK(cudaMemcpy(&d_recv_buffer[dst_offset],
+                                    &h_sym_tensor_local.data[src_offset],
+                                    item_size * sizeof(float),
+                                    cudaMemcpyDeviceToDevice));
+            }
+        }
+
         if (rank == 0) printf("   All-to-All complete\n");
         
         // Step 7: Process local experts (PURE GPU - NO LOOPS)
@@ -1018,7 +1056,7 @@ public:
         cudaFree(d_router_weights);
         cudaFree(d_router_indices);
         cudaFree(d_send_counts);
-        cudaFree(d_all_send_counts);
+        nvshmem_free(d_all_send_counts);
         cudaFree(d_send_offsets);
         cudaFree(d_recv_offsets);
         cudaFree(d_send_buffer);
@@ -1140,8 +1178,16 @@ void launch_flashdmoe(cudaStream_t stream) {
         return;
     }
 
-    CUDA_CHECK(cudaMemset(h_sym_tensor->data, 0, data_size));
-    CUDA_CHECK(cudaMemset((void*)h_sym_tensor->flags, 0, flag_size));
+    int total_elements = world_size * 2 * 2 * MAX_CAPACITY * dim;
+    int total_flags = world_size * 2 * 2 * MAX_CAPACITY;
+    int threads = 256;
+    int blocks = (max(total_elements, total_flags) + threads - 1) / threads;
+
+    init_symmetric_memory<<<blocks, threads>>>(
+        h_sym_tensor->data, (int*)h_sym_tensor->flags,
+        total_elements, total_flags
+    );
+    CUDA_CHECK(cudaDeviceSynchronize());
 
     SymmetricTensor* d_sym_tensor;
     CUDA_CHECK(cudaMalloc(&d_sym_tensor, sizeof(SymmetricTensor)));
