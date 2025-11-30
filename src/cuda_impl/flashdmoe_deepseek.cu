@@ -725,7 +725,13 @@ public:
         
         // Step 3: Exchange counts (use NCCL AllGather)
         int* d_all_send_counts;
-        CUDA_CHECK(cudaMalloc(&d_all_send_counts, world_size * world_size * sizeof(int)));
+        d_all_send_counts = (int*)nvshmem_malloc(world_size * world_size * sizeof(int));
+        if (!d_all_send_counts) {
+            printf("Rank %d: nvshmem_malloc failed for d_all_send_counts\n", rank);
+            nvshmem_barrier_all();
+            nvshmem_global_exit(1);
+            return;
+        }
         
         nvshmem_int_fcollect(NVSHMEM_TEAM_WORLD, d_all_send_counts, d_send_counts, world_size);
         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -1061,9 +1067,9 @@ float compute_error(float* a, float* b, int size) {
 void launch_flashdmoe(cudaStream_t stream) {
     int rank = nvshmem_my_pe();
     int world_size = nvshmem_n_pes();
-    
-    chdir("/root/week_11/FlashDMoE_DeepSeek");
-    
+
+    chdir("/workspace"); 
+        
     const char* test_dir = "tests/moe_large";
     
     if (rank == 0) {
@@ -1085,6 +1091,9 @@ void launch_flashdmoe(cudaStream_t stream) {
     FILE* fp = fopen(config_path, "r");
     if (!fp) {
         printf("Rank %d: ERROR - Cannot open %s\n", rank, config_path);
+        printf("Rank %d: Current directory: ", rank);
+        system("pwd");
+        nvshmem_barrier_all();
         nvshmem_global_exit(1);  
         return;       
     }
@@ -1098,6 +1107,7 @@ void launch_flashdmoe(cudaStream_t stream) {
     if (scanned != 7) {
         printf("Rank %d: ERROR - Config format wrong! Read %d values\n", rank, scanned);
         fclose(fp);
+        nvshmem_barrier_all(); 
         nvshmem_global_exit(1);  
         return;  
     }
@@ -1125,6 +1135,7 @@ void launch_flashdmoe(cudaStream_t stream) {
     if (!h_sym_tensor->data || !h_sym_tensor->flags) {
         printf("Rank %d: nvshmem_malloc failed!\n", rank);
         free(h_sym_tensor);
+        nvshmem_barrier_all();
         nvshmem_global_exit(1);
         return;
     }
@@ -1200,7 +1211,13 @@ void launch_flashdmoe(cudaStream_t stream) {
     float* h_input = load_array(filename, &rows, &cols);
     float *d_input, *d_output;
     CUDA_CHECK(cudaMalloc(&d_input, num_tokens * dim * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_output, num_tokens * dim * sizeof(float)));
+    d_output = (float*)nvshmem_malloc(num_tokens * dim * sizeof(float));
+    if (!d_output) {
+        printf("Rank %d: nvshmem_malloc failed for d_output\n", rank);
+        nvshmem_barrier_all();
+        nvshmem_global_exit(1);
+        return;
+    }
     CUDA_CHECK(cudaMemcpy(d_input, h_input, num_tokens * dim * sizeof(float), 
                         cudaMemcpyHostToDevice));
 
@@ -1250,7 +1267,7 @@ void launch_flashdmoe(cudaStream_t stream) {
     // Cleanup
     free(h_input);
     cudaFree(d_input);
-    cudaFree(d_output);
+    nvshmem_free(d_output);
 
     nvshmem_free(h_sym_tensor->data);
     nvshmem_free((void*)h_sym_tensor->flags);

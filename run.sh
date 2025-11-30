@@ -5,7 +5,7 @@ set -Eeuo pipefail
 # Usage: ./run.sh <gpu_count> [source_file]
 
 GPU_COUNT=${1:-2}
-SOURCE_FILE=${2:-src/cuda_impl/minimal_nvshmem_test.cu}
+SOURCE_FILE=${2:-src/cuda_impl/flashdmoe_deepseek.cu}
 
 # Check that GPU count is valid
 if ! [[ "$GPU_COUNT" =~ ^[1-8]$ ]]; then
