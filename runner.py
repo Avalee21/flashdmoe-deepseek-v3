@@ -57,7 +57,7 @@ image = (
             ),
         ]
     )
-    .pip_install(["triton", "nvshmem4py-cu12", "cuda-core[cu12]"])
+    .pip_install(["triton", "nvshmem4py-cu12", "cuda-core[cu12]", "colorama"])
     .add_local_dir(".", remote_path="/workspace")
 )
 
@@ -68,6 +68,15 @@ app = modal.App("nvshmem2")
 def run(code_path: str):
     import os
     import subprocess
+    import threading
+    import sys
+
+    sys.path.insert(0, "/workspace")
+    os.chdir("/workspace")
+    from monitor_gpu import monitor_gpu_utilization
+
+    monitor_thread = threading.Thread(target=monitor_gpu_utilization, args=(5,), daemon=True)
+    monitor_thread.start()
 
     nvshmem_home = os.environ.get("NVSHMEM_HOME", NVSHMEM_PREFIX)
 
