@@ -1,7 +1,7 @@
 #include "nvshmem_setup.cuh"
 #include <unistd.h>
 
-#define MAX_CAPACITY 2048
+#define MAX_CAPACITY 65536
 #define MAX_SIZE (MAX_CAPACITY * 2048)
 
 struct SymmetricTensor {
@@ -465,6 +465,92 @@ __global__ void dispatch_via_nvshmem(
             nvshmem_fence();  
             int flag_idx = flag_offset(rank, 0, 1, slot, P, R, B, capacity);
             nvshmem_int_p((int*)&flags[flag_idx], 1, dst);
+        }
+    }
+}
+
+// Compute which rank owns each token and where it should go
+__global__ void compute_return_destinations_kernel(
+    float* result_buffer,       // [total_recv, result_size] - current organization
+    int* return_dest_ranks,     // [total_recv] - OUTPUT: which rank to send each result to
+    int* return_dest_counts,    // [world_size] - OUTPUT: atomically count items per dest
+    int total_recv,
+    int result_size,
+    int tokens_per_rank,        // How many tokens each rank owns
+    int world_size              // NEW: for bounds checking
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    
+    if (idx < total_recv) {
+        // Read the token index from this result
+        int token_idx = (int)result_buffer[idx * result_size];
+        
+        // Determine which rank owns this token
+        int owner_rank = token_idx / tokens_per_rank;
+        
+        // CRITICAL: Validate owner_rank is in bounds
+        if (owner_rank < 0 || owner_rank >= world_size) {
+            // Invalid token_idx - skip this entry
+            return_dest_ranks[idx] = -1;  // Mark as invalid
+            return;
+        }
+        
+        // Store the destination
+        return_dest_ranks[idx] = owner_rank;
+        
+        // Atomically count how many items go to this destination
+        atomicAdd(&return_dest_counts[owner_rank], 1);
+    }
+}
+
+__global__ void quick_count(float* buf, int* counts, int total, int result_size, int offset, int local_num) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < total) {
+        int tok = (int)buf[idx * result_size];
+        if (tok >= offset && tok < offset + local_num) {
+            atomicAdd(&counts[tok - offset], 1);
+        }
+    }
+}
+
+// Reorganize result_buffer by destination rank
+__global__ void reorganize_by_destination_kernel(
+    float* result_buffer,           // [total_recv, result_size] - INPUT
+    float* reorganized_buffer,      // [total_recv, result_size] - OUTPUT
+    int* return_dest_ranks,         // [total_recv] - destination for each item
+    int* return_dest_offsets,       // [world_size+1] - cumulative offsets per destination
+    int* write_positions,           // [world_size] - atomic write counter per dest
+    int total_recv,
+    int result_size
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    
+    if (idx < total_recv) {
+        int dest_rank = return_dest_ranks[idx];
+        
+        // Get base offset for this destination
+        int base_offset = return_dest_offsets[dest_rank];
+        
+        // Atomically get the write position within this destination's section
+        int write_pos = atomicAdd(&write_positions[dest_rank], 1);
+        
+        // Calculate final position in reorganized buffer
+        int dst_idx = base_offset + write_pos;
+        
+        // Copy the entire result item
+        for (int d = 0; d < result_size; d++) {
+            reorganized_buffer[dst_idx * result_size + d] = 
+                result_buffer[idx * result_size + d];
+        }
+    }
+}
+
+__global__ void count_valid_kernel(float* buf, int* count, int total, int result_size, int offset, int num) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < total) {
+        int tok = (int)buf[idx * result_size];
+        if (tok >= offset && tok < offset + num) {
+            atomicAdd(count, 1);
         }
     }
 }
@@ -988,7 +1074,7 @@ public:
         CUDA_CHECK(cudaMalloc(&d_result_buffer, total_recv * result_size * sizeof(float)));
         // CRITICAL FIX: Initialize to zeros to avoid reading uninitialized memory
         // when copying local tokens back in the return communication phase
-        CUDA_CHECK(cudaMemset(d_result_buffer, 0, total_recv * result_size * sizeof(float)));
+        // CUDA_CHECK(cudaMemset(d_result_buffer, 0, total_recv * result_size * sizeof(float)));
 
         int local_start = rank * experts_per_rank;
 
@@ -1088,154 +1174,261 @@ public:
         }
         CUDA_CHECK(cudaDeviceSynchronize());
         
-        // Step 8: All-to-All to return results (reverse)
-        float* d_result_recv_buffer;
-        CUDA_CHECK(cudaMalloc(&d_result_recv_buffer, total_send * result_size * sizeof(float)));
+        // Step 8: Reorganize results by token ownership, then return to owners
+        if (rank == 0) printf("   Reorganizing results by destination...\n");
+        
+        // Allocate buffers for reorganization
+        int* d_return_dest_ranks;
+        int* d_return_dest_counts;
+        int* d_return_dest_offsets;
+        int* d_write_positions;
+        
+        CUDA_CHECK(cudaMalloc(&d_return_dest_ranks, total_recv * sizeof(int)));
+        CUDA_CHECK(cudaMalloc(&d_return_dest_counts, world_size * sizeof(int)));
+        CUDA_CHECK(cudaMalloc(&d_return_dest_offsets, (world_size + 1) * sizeof(int)));
+        CUDA_CHECK(cudaMalloc(&d_write_positions, world_size * sizeof(int)));
+        
+        CUDA_CHECK(cudaMemset(d_return_dest_counts, 0, world_size * sizeof(int)));
+        CUDA_CHECK(cudaMemset(d_write_positions, 0, world_size * sizeof(int)));
+        
+        // Compute destinations
+        int reorg_threads = 256;
+        int reorg_blocks = (total_recv + reorg_threads - 1) / reorg_threads;
+        
+        compute_return_destinations_kernel<<<reorg_blocks, reorg_threads>>>(
+            d_result_buffer, d_return_dest_ranks, d_return_dest_counts,
+            total_recv, result_size, local_num_tokens, world_size  // tokens_per_rank, world_size
+        );
 
-        if (rank == 0) printf("   Starting return communication...\n");
+        int* h_return_dest_counts_debug = (int*)malloc(world_size * sizeof(int));
+        cudaMemcpy(h_return_dest_counts_debug, d_return_dest_counts, 
+                world_size * sizeof(int), cudaMemcpyDeviceToHost);
 
-        // Copy result_buffer to host for NVSHMEM puts
-        float* h_result_buffer = (float*)malloc(total_recv * result_size * sizeof(float));
-        CUDA_CHECK(cudaMemcpy(h_result_buffer, d_result_buffer, 
-                            total_recv * result_size * sizeof(float), 
-                            cudaMemcpyDeviceToHost));
-
-        // DEBUG: Check what we're actually going to send to each destination
-        printf("\n=== RANK %d: ITEMS TO SEND BACK ===\n", rank);
-        for (int dst = 0; dst < world_size; dst++) {
-            if (h_recv_counts[dst] > 0) {
-                int offset = h_recv_offsets[dst] * result_size;
-                printf("To Rank %d: %d items starting at offset %d\n", 
-                       dst, h_recv_counts[dst], h_recv_offsets[dst]);
-                printf("  First item: token_idx=%.0f, data[0-2]: %.8f %.8f %.8f\n",
-                       h_result_buffer[offset],
-                       h_result_buffer[offset + 1],
-                       h_result_buffer[offset + 2],
-                       h_result_buffer[offset + 3]);
-            }
+        printf("\n=== RANK %d: DESTINATION COUNTS FROM REORGANIZATION ===\n", rank);
+        printf("tokens_per_rank used: %d\n", local_num_tokens);
+        for (int i = 0; i < world_size; i++) {
+            printf("To Rank %d: %d items\n", i, h_return_dest_counts_debug[i]);
         }
+        printf("Total: %d (should equal total_recv=%d)\n", 
+            h_return_dest_counts_debug[0] + h_return_dest_counts_debug[1], total_recv);
 
-        // RETURN PHASE: Send results BACK to originating ranks
-        // Key insight: In return phase, counts/offsets are SWAPPED
-        // - You received h_recv_counts[dst] items FROM dst in forward phase
-        // - Now you send h_recv_counts[dst] results BACK TO dst
-        // IMPORTANT: Skip rank == dst (local tokens handled separately below)
+        free(h_return_dest_counts_debug);
+        
+        // Copy counts to host and compute cumulative offsets
+        int* h_return_dest_counts = (int*)malloc(world_size * sizeof(int));
+        int* h_return_dest_offsets = (int*)malloc((world_size + 1) * sizeof(int));
+        
+        CUDA_CHECK(cudaMemcpy(h_return_dest_counts, d_return_dest_counts,
+                              world_size * sizeof(int), cudaMemcpyDeviceToHost));
+        
+        // Compute cumulative offsets (prefix sum)
+        h_return_dest_offsets[0] = 0;
+        for (int i = 0; i < world_size; i++) {
+            h_return_dest_offsets[i + 1] = h_return_dest_offsets[i] + h_return_dest_counts[i];
+        }
+        
+        CUDA_CHECK(cudaMemcpy(d_return_dest_offsets, h_return_dest_offsets,
+                              (world_size + 1) * sizeof(int), cudaMemcpyHostToDevice));
+        
+        // Allocate reorganized buffer
+        float* d_reorganized_result_buffer;
+        CUDA_CHECK(cudaMalloc(&d_reorganized_result_buffer, 
+                              total_recv * result_size * sizeof(float)));
+        
+        // Reorganize the buffer
+        reorganize_by_destination_kernel<<<reorg_blocks, reorg_threads>>>(
+            d_result_buffer, d_reorganized_result_buffer,
+            d_return_dest_ranks, d_return_dest_offsets, d_write_positions,
+            total_recv, result_size
+        );
+        
+        CUDA_CHECK(cudaDeviceSynchronize());
+        
+        // Debug: Print reorganization results
+        printf("\n=== RANK %d: REORGANIZED RESULTS ===\n", rank);
+
+        if (rank == 0) printf("   Exchanging reorganized counts...\n");
+        
+        // What I expect to receive from each rank (need to exchange)
+        int* h_expected_recv_counts = (int*)malloc(world_size * sizeof(int));
+        
+        // MPI_Alltoall: Each rank sends its send_counts, receives what others are sending
+        MPI_Alltoall(h_return_dest_counts,      // What I'm sending to each rank
+                     1, MPI_INT,
+                     h_expected_recv_counts,     // What I expect to receive from each rank
+                     1, MPI_INT,
+                     MPI_COMM_WORLD);
+        
+        // Compute receive offsets based on expected counts
+        int* h_expected_recv_offsets = (int*)malloc(world_size * sizeof(int));
+        h_expected_recv_offsets[0] = 0;
+        for (int i = 1; i < world_size; i++) {
+            h_expected_recv_offsets[i] = h_expected_recv_offsets[i-1] + h_expected_recv_counts[i-1];
+        }
+        
+        // Calculate total expected to receive
+        int total_expected = 0;
+        for (int i = 0; i < world_size; i++) {
+            total_expected += h_expected_recv_counts[i];
+        }
+        
+        printf("\n=== RANK %d: EXPECTED RECEIVE COUNTS ===\n", rank);
+        for (int i = 0; i < world_size; i++) {
+            printf("From Rank %d: expecting %d items (offset %d)\n", 
+                   i, h_expected_recv_counts[i], h_expected_recv_offsets[i]);
+        }
+        printf("Total expected: %d (should match local_num_tokens * top_k = %d)\n",
+               total_expected, local_num_tokens * top_k);
+
         for (int dst = 0; dst < world_size; dst++) {
-            if (dst == rank || h_recv_counts[dst] == 0) continue;
+            printf("To Rank %d: %d items at offset %d\n", 
+                   dst, h_return_dest_counts[dst], h_return_dest_offsets[dst]);
+        }
+        
+        // Now do the return communication using the REORGANIZED buffer
+        // The key difference: use h_return_dest_counts/offsets instead of h_recv_counts/offsets
+        
+        if (rank == 0) printf("   Starting return communication...\n");
+        
+        // Allocate receive buffer (size based on how many items we originally SENT)
+        float* d_result_recv_buffer;
+        CUDA_CHECK(cudaMalloc(&d_result_recv_buffer, total_expected * result_size * sizeof(float)));
+        
+        // Copy reorganized buffer to host for NVSHMEM puts
+        float* h_reorganized_buffer = (float*)malloc(total_recv * result_size * sizeof(float));
+        CUDA_CHECK(cudaMemcpy(h_reorganized_buffer, d_reorganized_result_buffer,
+                              total_recv * result_size * sizeof(float),
+                              cudaMemcpyDeviceToHost));
+        
+        // Send results back to token owners
+        for (int dst = 0; dst < world_size; dst++) {
+            if (dst == rank || h_return_dest_counts[dst] == 0) continue;
             
-            for (int i = 0; i < h_recv_counts[dst]; i++) {
-                int src_offset = (h_recv_offsets[dst] + i) * result_size;
+            for (int i = 0; i < h_return_dest_counts[dst]; i++) {
+                int src_offset = (h_return_dest_offsets[dst] + i) * result_size;
                 int slot = i;
                 
                 int dst_offset = sym_offset(rank, 1, 0, slot, 0,
                                             h_sym_tensor_local.P, h_sym_tensor_local.R,
                                             h_sym_tensor_local.B, h_sym_tensor_local.capacity,
                                             h_sym_tensor_local.dim);
-
+                
                 nvshmem_float_put(&h_sym_tensor_local.data[dst_offset],
-                                &h_result_buffer[src_offset],
-                                result_size,
-                                dst);
-
+                                  &h_reorganized_buffer[src_offset],
+                                  result_size, dst);
+                
                 int flag_idx = flag_offset(rank, 1, 0, slot,
-                                        h_sym_tensor_local.P, h_sym_tensor_local.R,
-                                        h_sym_tensor_local.B, h_sym_tensor_local.capacity);
+                                          h_sym_tensor_local.P, h_sym_tensor_local.R,
+                                          h_sym_tensor_local.B, h_sym_tensor_local.capacity);
                 nvshmem_int_p((int*)&h_sym_tensor_local.flags[flag_idx], 1, dst);
             }
         }
         nvshmem_fence();
-        free(h_result_buffer);
-
+        free(h_reorganized_buffer);
+        
         nvshmem_barrier_all();
-
-        // RECEIVE results back from other ranks
-        // Key insight: In return phase, you RECEIVE from ranks you SENT TO
-        // - You sent h_send_counts[src] items TO src in forward phase
-        // - Now you receive h_send_counts[src] results BACK FROM src
-        // IMPORTANT: Skip rank == src (local tokens handled separately below)
+        
+        // Receive results
+        // KEY INSIGHT: We expect to receive h_send_counts[src] items FROM each src
+        // (This is how many items we originally sent to src in forward pass)
         for (int src = 0; src < world_size; src++) {
-            if (src == rank || h_send_counts[src] == 0) continue;
+            if (src == rank || h_expected_recv_counts[src] == 0) continue;
             
-            for (int i = 0; i < h_send_counts[src]; i++) {
+            for (int i = 0; i < h_expected_recv_counts[src]; i++) {
                 int src_offset = sym_offset(src, 1, 0, i, 0,
-                                        h_sym_tensor_local.P, h_sym_tensor_local.R,
-                                        h_sym_tensor_local.B, h_sym_tensor_local.capacity,
-                                        h_sym_tensor_local.dim);
-                int dst_offset = (h_send_offsets[src] + i) * result_size;
+                                            h_sym_tensor_local.P, h_sym_tensor_local.R,
+                                            h_sym_tensor_local.B, h_sym_tensor_local.capacity,
+                                            h_sym_tensor_local.dim);
+                int dst_offset = (h_expected_recv_offsets[src] + i) * result_size;
                 
                 CUDA_CHECK(cudaMemcpy(&d_result_recv_buffer[dst_offset],
-                                    &h_sym_tensor_local.data[src_offset],
-                                    result_size * sizeof(float),
-                                    cudaMemcpyDeviceToDevice));
+                                      &h_sym_tensor_local.data[src_offset],
+                                      result_size * sizeof(float),
+                                      cudaMemcpyDeviceToDevice));
             }
         }
-
-        // Handle LOCAL tokens (tokens that stayed on same GPU)
-        // These don't go through NVSHMEM, so copy them directly
-        // CRITICAL: This must match the send/recv buffer positions exactly
-        if (h_send_counts[rank] > 0 && h_recv_counts[rank] > 0) {
-            // Verify counts match
-            if (h_send_counts[rank] != h_recv_counts[rank]) {
-                printf("ERROR: Rank %d local token count mismatch: send=%d, recv=%d\n",
-                       rank, h_send_counts[rank], h_recv_counts[rank]);
-            }
+        
+        // Handle local tokens
+        if (h_return_dest_counts[rank] > 0) {
+            int src_base = h_return_dest_offsets[rank];
+            int dst_base = h_expected_recv_offsets[rank];
             
-            for (int i = 0; i < h_send_counts[rank]; i++) {
-                int src_offset = (h_recv_offsets[rank] + i) * result_size;
-                int dst_offset = (h_send_offsets[rank] + i) * result_size;
+            for (int i = 0; i < h_return_dest_counts[rank]; i++) {
+                int src_offset = (src_base + i) * result_size;
+                int dst_offset = (dst_base + i) * result_size;
                 
                 CUDA_CHECK(cudaMemcpy(&d_result_recv_buffer[dst_offset],
-                                    &d_result_buffer[src_offset],
-                                    result_size * sizeof(float),
-                                    cudaMemcpyDeviceToDevice));
+                                      &d_reorganized_result_buffer[src_offset],
+                                      result_size * sizeof(float),
+                                      cudaMemcpyDeviceToDevice));
             }
         }
-
+        
         if (rank == 0) printf("   Return communication complete\n");
         
-        // DEBUG: Verify what we actually received
-        printf("\n=== RANK %d: ITEMS RECEIVED (in d_result_recv_buffer) ===\n", rank);
+        // Verify received results
+        printf("\n=== RANK %d: RECEIVED RESULTS ===\n", rank);
         float h_check[10];
+        int total_received = 0;
         for (int src = 0; src < world_size; src++) {
-            if (h_send_counts[src] > 0) {
-                int offset = h_send_offsets[src] * result_size;
-                cudaMemcpy(h_check, d_result_recv_buffer + offset, 4*sizeof(float), cudaMemcpyDeviceToHost);
-                printf("From Rank %d: %d items at offset %d\n", src, h_send_counts[src], h_send_offsets[src]);
+            if (h_expected_recv_counts[src] > 0) {
+                total_received += h_expected_recv_counts[src];
+                int offset = h_expected_recv_offsets[src] * result_size;
+                cudaMemcpy(h_check, d_result_recv_buffer + offset, 
+                          4*sizeof(float), cudaMemcpyDeviceToHost);
+                printf("From Rank %d: %d items at offset %d\n", 
+                       src, h_expected_recv_counts[src], h_expected_recv_offsets[src]);
                 printf("  First item: token_idx=%.0f, data[0-2]: %.8f %.8f %.8f\n",
                        h_check[0], h_check[1], h_check[2], h_check[3]);
             }
         }
+        printf("Total received: %d items (expected %d for %d tokens with top_k=%d)\n",
+               total_received, local_num_tokens * top_k, local_num_tokens, top_k);
         
-        // Step 9: Accumulate routed results into LOCAL output
+
+        int* d_valid_count;
+        cudaMalloc(&d_valid_count, sizeof(int));
+        cudaMemset(d_valid_count, 0, sizeof(int));
+
+        count_valid_kernel<<<(total_expected+255)/256, 256>>>(d_result_recv_buffer, d_valid_count, total_expected, result_size, token_offset, local_num_tokens);
+        int h_valid;
+        cudaMemcpy(&h_valid, d_valid_count, sizeof(int), cudaMemcpyDeviceToHost);
+        printf("Rank %d: Valid items in recv buffer: %d (expected %d)\n", rank, h_valid, local_num_tokens * top_k);
+
+
+        // Step 9: Accumulate routed results
         CUDA_CHECK(cudaMemset(d_local_output, 0, local_num_tokens * dim * sizeof(float)));
-
+        
         int accum_threads = 256;
-        int accum_blocks = (total_send + accum_threads - 1) / accum_threads;
+        int accum_blocks = (total_expected + accum_threads - 1) / accum_threads;
         accumulate_results_kernel<<<accum_blocks, accum_threads>>>(
-            d_result_recv_buffer, d_local_output, total_send, dim, token_offset, local_num_tokens
+            d_result_recv_buffer, d_local_output, total_expected, dim, 
+            token_offset, local_num_tokens
         );
-        // CUDA_CHECK(cudaDeviceSynchronize());
 
+        int* d_test_count;
+        cudaMalloc(&d_test_count, local_num_tokens * sizeof(int));
+        cudaMemset(d_test_count, 0, local_num_tokens * sizeof(int));
+
+        quick_count<<<(total_expected+255)/256, 256>>>(d_result_recv_buffer, d_test_count, total_expected, result_size, token_offset, local_num_tokens);
+        int h_first_counts[10];
+        cudaMemcpy(h_first_counts, d_test_count, 10*sizeof(int), cudaMemcpyDeviceToHost);
+        printf("First 10 token counts: ");
+        for(int i=0; i<10; i++) printf("%d ", h_first_counts[i]);
+        printf("(should all be %d)\n", top_k);
+        
         CUDA_CHECK(cudaDeviceSynchronize());
-
-        // Debug: Show d_local_output from ALL ranks before adding shared expert
-        printf("\n=== DEBUG: d_local_output BEFORE SHARED (Rank %d) ===\n", rank);
-        printf("token_offset: %d, local_num_tokens: %d\n", token_offset, local_num_tokens);
-
-        float h_before_shared[5];
-        cudaMemcpy(h_before_shared, d_local_output, 5*sizeof(float), cudaMemcpyDeviceToHost);
-        printf("First 5 (local token 0): %.8f %.8f %.8f %.8f %.8f\n",
-            h_before_shared[0], h_before_shared[1], h_before_shared[2], 
-            h_before_shared[3], h_before_shared[4]);
-
-        // Load and print expected routed output for comparison
-        if (test_dir != NULL) {
-            float expected_routed[256];
-            load_expected_token(test_dir, "routed_output.txt", token_offset, dim, expected_routed);
-            print_expected("Expected (local token 0)", expected_routed, dim, 5);
-        }
-
-        if (rank == 0) printf("   Routed results accumulated\n");
+        
+        // Cleanup reorganization buffers
+        cudaFree(d_return_dest_ranks);
+        cudaFree(d_return_dest_counts);
+        cudaFree(d_return_dest_offsets);
+        cudaFree(d_write_positions);
+        cudaFree(d_reorganized_result_buffer);
+        free(h_return_dest_counts);
+        free(h_return_dest_offsets);
+        free(h_expected_recv_counts);
+        free(h_expected_recv_offsets);
 
         // Step 10: Add shared expert (on LOCAL shard)
         float* d_shared_output;
