@@ -68,30 +68,9 @@ def run_1(code_path: str):
 def run_2(code_path: str):
     _run_nvshmem(code_path, 2)
 
-@app.function(gpu="A100-40GB:3", image=image, timeout=600)
-def run_3(code_path: str):
-    _run_nvshmem(code_path, 3)
-
 @app.function(gpu="A100-40GB:4", image=image, timeout=600)
 def run_4(code_path: str):
     _run_nvshmem(code_path, 4)
-
-@app.function(gpu="A100-40GB:5", image=image, timeout=600)
-def run_5(code_path: str):
-    _run_nvshmem(code_path, 5)
-
-@app.function(gpu="A100-40GB:6", image=image, timeout=600)
-def run_6(code_path: str):
-    _run_nvshmem(code_path, 6)
-
-@app.function(gpu="A100-40GB:7", image=image, timeout=600)
-def run_7(code_path: str):
-    _run_nvshmem(code_path, 7)
-
-@app.function(gpu="A100-40GB:8", image=image, timeout=600)
-def run_8(code_path: str):
-    _run_nvshmem(code_path, 8)
-
 
 def _run_nvshmem(code_path: str, ndevices: int):
     import os
