@@ -646,6 +646,14 @@ public:
 };
 
 // ============================================================================
+// Forward Declarations for Helper Functions
+// ============================================================================
+
+void load_expected_token(const char* test_dir, const char* filename, 
+                         int token_idx, int dim, float* output);
+void print_expected(const char* label, float* expected, int dim, int print_count = 5);
+
+// ============================================================================
 // DeepseekV3MoE - Complete MoE Layer
 // ============================================================================
 
@@ -678,7 +686,8 @@ public:
     
     void forward(float* d_input, float* d_output, int num_tokens, 
             SymmetricTensor* d_sym_tensor,
-            cudaStream_t stream = 0) {
+            cudaStream_t stream = 0,
+            const char* test_dir = NULL) {  // Add test_dir parameter
 
         // START TIMING
         cudaEvent_t start, stop;
@@ -967,6 +976,7 @@ public:
         // Step 7: Process local experts (PURE GPU - NO LOOPS)
         float* d_result_buffer;
         CUDA_CHECK(cudaMalloc(&d_result_buffer, total_recv * result_size * sizeof(float)));
+        CUDA_CHECK(cudaMemset(d_result_buffer, 0, total_recv * result_size * sizeof(float)));
 
         int local_start = rank * experts_per_rank;
 
@@ -1078,10 +1088,26 @@ public:
                             total_recv * result_size * sizeof(float), 
                             cudaMemcpyDeviceToHost));
 
+        // DEBUG: Check what we're actually going to send to each destination
+        printf("\n=== RANK %d: ITEMS TO SEND BACK ===\n", rank);
+        for (int dst = 0; dst < world_size; dst++) {
+            if (h_recv_counts[dst] > 0) {
+                int offset = h_recv_offsets[dst] * result_size;
+                printf("To Rank %d: %d items starting at offset %d\n", 
+                       dst, h_recv_counts[dst], h_recv_offsets[dst]);
+                printf("  First item: token_idx=%.0f, data[0-2]: %.8f %.8f %.8f\n",
+                       h_result_buffer[offset],
+                       h_result_buffer[offset + 1],
+                       h_result_buffer[offset + 2],
+                       h_result_buffer[offset + 3]);
+            }
+        }
+
         // RETURN PHASE: Send results BACK to originating ranks
         // Key insight: In return phase, counts/offsets are SWAPPED
         // - You received h_recv_counts[dst] items FROM dst in forward phase
         // - Now you send h_recv_counts[dst] results BACK TO dst
+        // IMPORTANT: Skip rank == dst (local tokens handled separately below)
         for (int dst = 0; dst < world_size; dst++) {
             if (dst == rank || h_recv_counts[dst] == 0) continue;
             
@@ -1092,11 +1118,11 @@ public:
                 int dst_offset = sym_offset(rank, 1, 0, slot, 0,
                                             h_sym_tensor_local.P, h_sym_tensor_local.R,
                                             h_sym_tensor_local.B, h_sym_tensor_local.capacity,
-                                            h_sym_tensor_local.dim);  // Use the struct's dim!
+                                            h_sym_tensor_local.dim);
 
                 nvshmem_float_put(&h_sym_tensor_local.data[dst_offset],
                                 &h_result_buffer[src_offset],
-                                result_size,  // Still transfer result_size elements
+                                result_size,
                                 dst);
 
                 int flag_idx = flag_offset(rank, 1, 0, slot,
@@ -1114,6 +1140,7 @@ public:
         // Key insight: In return phase, you RECEIVE from ranks you SENT TO
         // - You sent h_send_counts[src] items TO src in forward phase
         // - Now you receive h_send_counts[src] results BACK FROM src
+        // IMPORTANT: Skip rank == src (local tokens handled separately below)
         for (int src = 0; src < world_size; src++) {
             if (src == rank || h_send_counts[src] == 0) continue;
             
@@ -1133,7 +1160,14 @@ public:
 
         // Handle LOCAL tokens (tokens that stayed on same GPU)
         // These don't go through NVSHMEM, so copy them directly
+        // CRITICAL: This must match the send/recv buffer positions exactly
         if (h_send_counts[rank] > 0 && h_recv_counts[rank] > 0) {
+            // Verify counts match
+            if (h_send_counts[rank] != h_recv_counts[rank]) {
+                printf("ERROR: Rank %d local token count mismatch: send=%d, recv=%d\n",
+                       rank, h_send_counts[rank], h_recv_counts[rank]);
+            }
+            
             for (int i = 0; i < h_send_counts[rank]; i++) {
                 int src_offset = (h_recv_offsets[rank] + i) * result_size;
                 int dst_offset = (h_send_offsets[rank] + i) * result_size;
@@ -1146,6 +1180,19 @@ public:
         }
 
         if (rank == 0) printf("   Return communication complete\n");
+        
+        // DEBUG: Verify what we actually received
+        printf("\n=== RANK %d: ITEMS RECEIVED (in d_result_recv_buffer) ===\n", rank);
+        float h_check[10];
+        for (int src = 0; src < world_size; src++) {
+            if (h_send_counts[src] > 0) {
+                int offset = h_send_offsets[src] * result_size;
+                cudaMemcpy(h_check, d_result_recv_buffer + offset, 4*sizeof(float), cudaMemcpyDeviceToHost);
+                printf("From Rank %d: %d items at offset %d\n", src, h_send_counts[src], h_send_offsets[src]);
+                printf("  First item: token_idx=%.0f, data[0-2]: %.8f %.8f %.8f\n",
+                       h_check[0], h_check[1], h_check[2], h_check[3]);
+            }
+        }
         
         // Step 9: Accumulate routed results into LOCAL output
         CUDA_CHECK(cudaMemset(d_local_output, 0, local_num_tokens * dim * sizeof(float)));
@@ -1169,8 +1216,11 @@ public:
             h_before_shared[0], h_before_shared[1], h_before_shared[2], 
             h_before_shared[3], h_before_shared[4]);
 
-        if (rank == 0) {
-            printf("Expected (global token 0): 0.00064688 0.04800993 -0.05330145 0.00671095 -0.06290989\n");
+        // Load and print expected routed output for comparison
+        if (test_dir != NULL) {
+            float expected_routed[256];
+            load_expected_token(test_dir, "routed_output.txt", token_offset, dim, expected_routed);
+            print_expected("Expected (local token 0)", expected_routed, dim, 5);
         }
 
         if (rank == 0) printf("   Routed results accumulated\n");
@@ -1194,8 +1244,11 @@ public:
             }
         }
         
-        if (rank == 0) {
-            printf("Expected (global token 0): 0.13286305 -0.04227249 -0.02631928 0.13438291 -0.01979973\n");
+        // Load and print expected shared expert output for comparison
+        if (test_dir != NULL) {
+            float expected_shared[256];
+            load_expected_token(test_dir, "shared_expert_output.txt", token_offset, dim, expected_shared);
+            print_expected("Expected (local token 0)", expected_shared, dim, 5);
         }
 
         // Add shared expert output on GPU
@@ -1216,8 +1269,11 @@ public:
                h_after_shared[0], h_after_shared[1], h_after_shared[2], 
                h_after_shared[3], h_after_shared[4]);
         
-        if (rank == 0) {
-            printf("Expected (global token 0): 0.13350993 0.00573745 -0.07962073 0.14109387 -0.08270963\n");
+        // Load and print expected final output for comparison
+        if (test_dir != NULL) {
+            float expected_final[256];
+            load_expected_token(test_dir, "output.txt", token_offset, dim, expected_final);
+            print_expected("Expected (local token 0)", expected_final, dim, 5);
         }
 
 
@@ -1273,8 +1329,11 @@ public:
             h_token_16384[0], h_token_16384[1], h_token_16384[2], 
             h_token_16384[3], h_token_16384[4]);
 
-        if (rank == 0) {
-            printf("Expected token 0: 0.13350993 0.00573745 -0.07962073 0.14109387 -0.08270963\n");
+        if (rank == 0 && test_dir != NULL) {
+            // Load expected final output
+            float expected_final[256];
+            load_expected_token(test_dir, "output.txt", 0, dim, expected_final);
+            print_expected("Expected token 0", expected_final, dim, 5);
         }
 
         // END TIMING
@@ -1335,6 +1394,62 @@ float* load_array(const char* filename, int* rows, int* cols) {
     return data;
 }
 
+// Load expected value for a specific token from intermediate output files
+void load_expected_token(const char* test_dir, const char* filename, 
+                         int token_idx, int dim, float* output) {
+    char path[512];
+    sprintf(path, "%s/%s", test_dir, filename);
+    
+    FILE* fp = fopen(path, "r");
+    if (!fp) {
+        // File doesn't exist - not available for this test
+        output[0] = NAN;  // Mark as unavailable
+        return;
+    }
+    
+    int rows, cols;
+    if (fscanf(fp, "%d %d", &rows, &cols) != 2 || cols != dim) {
+        fclose(fp);
+        output[0] = NAN;
+        return;
+    }
+    
+    // Skip to the desired token
+    for (int i = 0; i < token_idx * dim; i++) {
+        float dummy;
+        if (fscanf(fp, "%f", &dummy) != 1) {
+            fclose(fp);
+            output[0] = NAN;
+            return;
+        }
+    }
+    
+    // Read the token's values
+    for (int i = 0; i < dim; i++) {
+        if (fscanf(fp, "%f", &output[i]) != 1) {
+            output[0] = NAN;
+            fclose(fp);
+            return;
+        }
+    }
+    
+    fclose(fp);
+}
+
+// Print expected values if available
+void print_expected(const char* label, float* expected, int dim, int print_count) {
+    if (isnan(expected[0])) {
+        // Not available for this test case
+        return;
+    }
+    
+    printf("%s: ", label);
+    for (int i = 0; i < print_count && i < dim; i++) {
+        printf("%.8f ", expected[i]);
+    }
+    printf("\n");
+}
+
 float compute_error(float* a, float* b, int size) {
     float max_error = 0.0f;
     for (int i = 0; i < size; i++) {
@@ -1352,8 +1467,8 @@ void launch_flashdmoe(cudaStream_t stream) {
     int rank = nvshmem_my_pe();
     int world_size = nvshmem_n_pes();
 
-    chdir("/workspace"); 
-        
+    chdir("/workspace");
+
     const char* test_dir = "tests/moe_large";
     
     if (rank == 0) {
@@ -1527,8 +1642,8 @@ void launch_flashdmoe(cudaStream_t stream) {
 
     if (rank == 0) printf("Running MoE forward with NVSHMEM...\n\n");
 
-    // Run forward pass
-    moe.forward(d_input, d_output, num_tokens, d_sym_tensor, stream);
+    // Run forward pass with test_dir for dynamic expected value loading
+    moe.forward(d_input, d_output, num_tokens, d_sym_tensor, stream, test_dir);
 
     if (rank == 0) {
         printf("\n================================\n");
