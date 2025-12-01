@@ -221,13 +221,23 @@ __global__ void accumulate_results_kernel(
     float* output,          // [local_num_tokens, dim]
     int total_items,
     int dim,
-    int token_offset        // NEW: offset to convert global->local
+    int token_offset,       // offset to convert global->local  
+    int local_num_tokens    // NEW: number of tokens this rank owns
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     
     if (idx < total_items) {
         int result_size = 1 + dim;
         int global_token_idx = (int)result_buffer[idx * result_size];
+        
+        // CRITICAL FIX: Skip uninitialized entries (token_idx == 0 from memset)
+        // Valid token indices for this rank are [token_offset, token_offset + local_num_tokens)
+        if (global_token_idx < token_offset || 
+            global_token_idx >= token_offset + local_num_tokens) {
+            // Skip - either uninitialized or belongs to different rank
+            return;
+        }
+        
         int local_token_idx = global_token_idx - token_offset;  // Convert to local
         
         // Atomically add weighted results
@@ -976,6 +986,8 @@ public:
         // Step 7: Process local experts (PURE GPU - NO LOOPS)
         float* d_result_buffer;
         CUDA_CHECK(cudaMalloc(&d_result_buffer, total_recv * result_size * sizeof(float)));
+        // CRITICAL FIX: Initialize to zeros to avoid reading uninitialized memory
+        // when copying local tokens back in the return communication phase
         CUDA_CHECK(cudaMemset(d_result_buffer, 0, total_recv * result_size * sizeof(float)));
 
         int local_start = rank * experts_per_rank;
@@ -1200,7 +1212,7 @@ public:
         int accum_threads = 256;
         int accum_blocks = (total_send + accum_threads - 1) / accum_threads;
         accumulate_results_kernel<<<accum_blocks, accum_threads>>>(
-            d_result_recv_buffer, d_local_output, total_send, dim, token_offset
+            d_result_recv_buffer, d_local_output, total_send, dim, token_offset, local_num_tokens
         );
         // CUDA_CHECK(cudaDeviceSynchronize());
 
