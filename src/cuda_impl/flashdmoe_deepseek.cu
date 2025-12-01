@@ -208,7 +208,11 @@ __global__ void count_tokens_per_rank_kernel(
     if (token_idx < num_tokens) {
         for (int k = 0; k < top_k; k++) {
             int expert_id = indices[token_idx * top_k + k];
-            int target_rank = expert_id / experts_per_rank;
+            // int target_rank = expert_id / experts_per_rank;
+            int target_rank = -1;
+            if (expert_id < 22) target_rank = 0;
+            else if (expert_id < 43) target_rank = 1;  
+            else target_rank = 2;
             atomicAdd(&counts[target_rank], 1);
         }
     }
@@ -312,6 +316,49 @@ __global__ void apply_weights_kernel(
             result_buffer[recv_idx * result_size + 1 + d] = 
                 expert_outputs[idx * dim + d] * weight;
         }
+    }
+}
+
+
+__global__ void reorganize_results_kernel(
+    float* result_buffer,      // Input: organized by source rank
+    float* send_buffer,        // Output: organized by destination rank
+    int* recv_offsets,         // Source offsets
+    int* send_offsets,         // Destination offsets  
+    int* send_counts,          // How many going to each rank
+    int* send_positions,       // Current write position for each rank (atomic counter)
+    int total_items,
+    int result_size,
+    int world_size,
+    int token_offset,          // This rank's first token index
+    int local_num_tokens       // This rank's total tokens
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_items) return;
+    
+    // Get token_idx to determine which rank it goes back to
+    int token_idx = (int)result_buffer[idx * result_size];
+    
+    // Determine destination rank based on token_idx
+    int dst_rank = -1;
+    for (int r = 0; r < world_size; r++) {
+        int rank_start = r * local_num_tokens;  // Assumes equal distribution
+        int rank_end = rank_start + local_num_tokens;
+        if (token_idx >= rank_start && token_idx < rank_end) {
+            dst_rank = r;
+            break;
+        }
+    }
+    
+    if (dst_rank < 0) return;  // Invalid token
+    
+    // Get next available position for this destination
+    int pos = atomicAdd(&send_positions[dst_rank], 1);
+    int dst_offset = (send_offsets[dst_rank] + pos) * result_size;
+    
+    // Copy data
+    for (int d = 0; d < result_size; d++) {
+        send_buffer[dst_offset + d] = result_buffer[idx * result_size + d];
     }
 }
 
@@ -618,8 +665,21 @@ public:
     DeepseekV3NaiveMoe(int dim, int inter_dim, int n_experts, int rank, int world_size)
         : dim(dim), inter_dim(inter_dim), n_experts(n_experts) {
         
-        n_local_experts = n_experts / world_size;
-        local_start = rank * n_local_experts;
+        // n_local_experts = n_experts / world_size;
+        // local_start = rank * n_local_experts;
+        // local_end = local_start + n_local_experts;
+
+        int base_experts = n_experts / world_size;
+        int remainder = n_experts % world_size;
+
+        // Ranks 0 to (remainder-1) get one extra expert
+        if (rank < remainder) {
+            n_local_experts = base_experts + 1;
+            local_start = rank * n_local_experts;
+        } else {
+            n_local_experts = base_experts;
+            local_start = remainder * (base_experts + 1) + (rank - remainder) * base_experts;
+        }
         local_end = local_start + n_local_experts;
 
         printf("DeepseekV3NaiveMoe created:\n");
@@ -726,9 +786,10 @@ public:
                             local_num_tokens * dim * sizeof(float),
                             cudaMemcpyDeviceToDevice));
         
-        int experts_per_rank = n_experts / world_size;
-        int item_size = 3 + dim;  // token_idx + expert_id + weight + token_data
-        int result_size = 1 + dim; // token_idx + weighted_output
+        int experts_per_rank = routed_experts->n_local_experts;
+        int local_start = routed_experts->local_start;
+        int item_size = 3 + dim;
+        int result_size = 1 + dim;
         
         // Step 1: Run gate to get routing (on LOCAL shard only)
         float *d_router_weights;
@@ -843,7 +904,11 @@ public:
             for (int k = 0; k < top_k; k++) {
                 int expert_id = h_indices[i * top_k + k];
                 float weight = h_weights[i * top_k + k];
-                int target_rank = expert_id / experts_per_rank;
+                // int target_rank = expert_id / experts_per_rank;
+                int target_rank = -1;
+                if (expert_id < 22) target_rank = 0;
+                else if (expert_id < 43) target_rank = 1;  
+                else target_rank = 2;
                 
                 int write_pos = h_send_offsets[target_rank] + current_pos[target_rank];
                 current_pos[target_rank]++;
@@ -986,11 +1051,11 @@ public:
         // Step 7: Process local experts (PURE GPU - NO LOOPS)
         float* d_result_buffer;
         CUDA_CHECK(cudaMalloc(&d_result_buffer, total_recv * result_size * sizeof(float)));
-        // CRITICAL FIX: Initialize to zeros to avoid reading uninitialized memory
-        // when copying local tokens back in the return communication phase
         CUDA_CHECK(cudaMemset(d_result_buffer, 0, total_recv * result_size * sizeof(float)));
 
-        int local_start = rank * experts_per_rank;
+        printf("Rank %d: Processing experts %d to %d (%d local experts), total_recv=%d\n",
+             rank, local_start, local_start + experts_per_rank - 1, experts_per_rank, total_recv);
+
 
         for (int local_expert_id = 0; local_expert_id < experts_per_rank; local_expert_id++) {
             int global_expert_id = local_start + local_expert_id;
@@ -1094,6 +1159,17 @@ public:
 
         if (rank == 0) printf("   Starting return communication...\n");
 
+        if (rank == 0) {
+            printf("\n=== RANK 0: EXPERT OUTPUT CHECK ===\n");
+            // Check first few items in d_result_buffer on GPU
+            float* h_check = (float*)malloc(10 * result_size * sizeof(float));
+            CUDA_CHECK(cudaMemcpy(h_check, d_result_buffer, 
+                                10 * result_size * sizeof(float), 
+                                cudaMemcpyDeviceToHost));
+            printf("First item in d_result_buffer: %.8f %.8f %.8f\n",
+                h_check[1], h_check[2], h_check[3]);
+            free(h_check);
+        }
         // Copy result_buffer to host for NVSHMEM puts
         float* h_result_buffer = (float*)malloc(total_recv * result_size * sizeof(float));
         CUDA_CHECK(cudaMemcpy(h_result_buffer, d_result_buffer, 
@@ -1591,10 +1667,10 @@ void launch_flashdmoe(cudaStream_t stream) {
     if (rank == 0) printf(" Loaded gate weights\n");
 
     // Load local expert weights
-    int experts_per_rank = n_experts / world_size;
-    int local_start = rank * experts_per_rank;
+    int local_start = moe.routed_experts->local_start;
+    int n_local_experts = moe.routed_experts->n_local_experts;
 
-    for (int i = 0; i < experts_per_rank; i++) {
+    for (int i = 0; i < n_local_experts; i++) {
         int global_id = local_start + i;
         char filename[256];
         
