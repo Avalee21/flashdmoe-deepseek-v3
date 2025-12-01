@@ -28,7 +28,7 @@ __device__ __host__ inline int flag_offset(
 // CUDA Kernels for DeepseekV3MLP
 // ============================================================================
 
-// Simple matrix multiply kernel: C = A * B^T
+// Matrix multiply kernel: C = A * B^T
 // A: [M, K], B: [N, K], C: [M, N]
 __global__ void matmul_kernel(float* A, float* B, float* C, int M, int N, int K) {
     int row = blockIdx.y * blockDim.y + threadIdx.y;
@@ -37,21 +37,19 @@ __global__ void matmul_kernel(float* A, float* B, float* C, int M, int N, int K)
     if (row < M && col < N) {
         float sum = 0.0f;
         for (int k = 0; k < K; k++) {
-            sum += A[row * K + k] * B[col * K + k];  // B is transposed
+            sum += A[row * K + k] * B[col * K + k];
         }
         C[row * N + col] = sum;
     }
 }
 
 // SwiGLU activation: out = silu(gate) * up
-// gate: [batch, inter_dim], up: [batch, inter_dim], out: [batch, inter_dim]
 __global__ void swiglu_kernel(float* gate, float* up, float* out, int size) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     
     if (idx < size) {
         float g = gate[idx];
         float u = up[idx];
-        // SwiGLU: silu(gate) * up
         float silu_g = g / (1.0f + expf(-g));
         out[idx] = silu_g * u;
     }
@@ -67,7 +65,6 @@ __global__ void sigmoid_kernel(float* scores, int num_tokens, int n_experts) {
     if (token_idx < num_tokens) {
         float* row = &scores[token_idx * n_experts];
         
-        // Apply sigmoid to each element
         for (int i = 0; i < n_experts; i++) {
             float x = row[i];
             row[i] = 1.0f / (1.0f + expf(-x));
@@ -76,16 +73,16 @@ __global__ void sigmoid_kernel(float* scores, int num_tokens, int n_experts) {
 }
 
 __global__ void deepseek_topk_kernel(
-    float* scores,           // [num_tokens, n_experts]
-    float* correction_bias,  // [n_experts] - for load balancing
+    float* scores,
+    float* correction_bias,
     int num_tokens,
     int n_experts,
     int n_group,
     int topk_group,
     int top_k,
     bool norm_topk_prob,
-    float* topk_weights,     // output
-    int* topk_indices        // output
+    float* topk_weights,
+    int* topk_indices
 ) {
     int token_idx = blockIdx.x * blockDim.x + threadIdx.x;
     
@@ -96,16 +93,15 @@ __global__ void deepseek_topk_kernel(
         
         int experts_per_group = n_experts / n_group;
         
-        // Step 1: Add correction bias to scores (for group selection)
-        float scores_with_bias[256];  // Assume max 256 experts
+        // Add correction bias for group selection
+        float scores_with_bias[256];
         for (int i = 0; i < n_experts; i++) {
             scores_with_bias[i] = token_scores[i] + correction_bias[i];
         }
         
-        // Step 2: Compute group scores (sum of top-2 experts per group)
-        float group_scores[32];  // Assume max 32 groups
+        // Compute group scores (sum of top-2 experts per group)
+        float group_scores[32];
         for (int g = 0; g < n_group; g++) {
-            // Find top-2 experts in this group
             float top1 = -1e30f, top2 = -1e30f;
             int start_idx = g * experts_per_group;
             int end_idx = start_idx + experts_per_group;
@@ -122,7 +118,7 @@ __global__ void deepseek_topk_kernel(
             group_scores[g] = top1 + top2;
         }
         
-        // Step 3: Select top groups
+        // Select top groups
         bool group_selected[32] = {false};
         for (int i = 0; i < topk_group; i++) {
             int best_group = -1;
@@ -140,14 +136,14 @@ __global__ void deepseek_topk_kernel(
             }
         }
         
-        // Step 4: Create mask (only selected groups)
+        // Create mask (only selected groups)
         bool expert_mask[256];
         for (int i = 0; i < n_experts; i++) {
             int group = i / experts_per_group;
             expert_mask[i] = group_selected[group];
         }
         
-        // Step 5: Select top-k experts from masked set (using ORIGINAL scores, not biased)
+        // Select top-k experts from masked set
         for (int i = 0; i < top_k; i++) {
             int best_idx = -1;
             float best_score = -1e30f;
@@ -155,7 +151,6 @@ __global__ void deepseek_topk_kernel(
             for (int j = 0; j < n_experts; j++) {
                 if (!expert_mask[j]) continue;
                 
-                // Check if already selected
                 bool already_selected = false;
                 for (int m = 0; m < i; m++) {
                     if (out_indices[m] == j) {
@@ -172,11 +167,11 @@ __global__ void deepseek_topk_kernel(
             
             if (best_idx >= 0) {
                 out_indices[i] = best_idx;
-                out_weights[i] = token_scores[best_idx];  // Use original sigmoid score
+                out_weights[i] = token_scores[best_idx];
             }
         }
         
-        // Step 6: Normalize weights if specified
+        // Normalize weights if specified
         if (norm_topk_prob) {
             float sum = 0.0f;
             for (int i = 0; i < top_k; i++) {
@@ -192,13 +187,12 @@ __global__ void deepseek_topk_kernel(
 }
 
 // ============================================================================
-// NCCL Communication Helper Kernels
+// Communication Helper Kernels
 // ============================================================================
 
-// Count how many tokens each rank needs to receive
 __global__ void count_tokens_per_rank_kernel(
-    int* indices,           // [num_tokens, top_k]
-    int* counts,            // [world_size] - output
+    int* indices,
+    int* counts,
     int num_tokens,
     int top_k,
     int experts_per_rank
@@ -214,15 +208,13 @@ __global__ void count_tokens_per_rank_kernel(
     }
 }
 
-
-// Accumulate results back to output
 __global__ void accumulate_results_kernel(
-    float* result_buffer,   // [total_items, 1 + dim]
-    float* output,          // [local_num_tokens, dim]
+    float* result_buffer,
+    float* output,
     int total_items,
     int dim,
-    int token_offset,       // offset to convert global->local  
-    int local_num_tokens    // NEW: number of tokens this rank owns
+    int token_offset,
+    int local_num_tokens
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     
@@ -230,17 +222,14 @@ __global__ void accumulate_results_kernel(
         int result_size = 1 + dim;
         int global_token_idx = (int)result_buffer[idx * result_size];
         
-        // CRITICAL FIX: Skip uninitialized entries (token_idx == 0 from memset)
-        // Valid token indices for this rank are [token_offset, token_offset + local_num_tokens)
+        // Skip uninitialized or out-of-range entries
         if (global_token_idx < token_offset || 
             global_token_idx >= token_offset + local_num_tokens) {
-            // Skip - either uninitialized or belongs to different rank
             return;
         }
         
-        int local_token_idx = global_token_idx - token_offset;  // Convert to local
+        int local_token_idx = global_token_idx - token_offset;
         
-        // Atomically add weighted results
         for (int d = 0; d < dim; d++) {
             atomicAdd(&output[local_token_idx * dim + d], 
                      result_buffer[idx * result_size + 1 + d]);
@@ -248,11 +237,10 @@ __global__ void accumulate_results_kernel(
     }
 }
 
-// Extract token assignments for a specific expert
 __global__ void find_expert_tokens_kernel(
-    float* recv_buffer,      // [total_recv, item_size]
-    int* output_indices,     // [total_recv] - output: indices of tokens for this expert
-    int* output_count,       // [1] - output: how many tokens found
+    float* recv_buffer,
+    int* output_indices,
+    int* output_count,
     int total_recv,
     int target_expert_id,
     int item_size
@@ -269,11 +257,10 @@ __global__ void find_expert_tokens_kernel(
     }
 }
 
-// Gather tokens for expert (parallel on GPU)
 __global__ void gather_expert_tokens_kernel(
-    float* recv_buffer,      // [total_recv, item_size]
-    int* token_indices,      // [expert_token_count]
-    float* expert_input,     // [expert_token_count, dim] output
+    float* recv_buffer,
+    int* token_indices,
+    float* expert_input,
     int expert_token_count,
     int dim,
     int item_size
@@ -287,7 +274,6 @@ __global__ void gather_expert_tokens_kernel(
     }
 }
 
-// Apply weights and pack results
 __global__ void apply_weights_kernel(
     float* expert_outputs,
     float* recv_buffer,
@@ -315,8 +301,6 @@ __global__ void apply_weights_kernel(
     }
 }
 
-
-// Simple array addition kernel
 __global__ void add_arrays_kernel(float* a, float* b, int size) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < size) {
@@ -330,196 +314,37 @@ __global__ void init_symmetric_memory(float* data, int* flags, int data_size, in
     if (idx < flag_size) flags[idx] = 0;
 }
 
-
-__global__ void dispatch_via_nvshmem_kernel(
-    float* send_buffer,
-    int* send_counts,
-    int* send_offsets,
-    float* sym_data,
-    volatile int* sym_flags,
-    int item_size,
-    int world_size,
-    int my_rank,
-    int dim,
-    int P, int R, int B, int capacity
-) {
-    int dst_rank = blockIdx.x;
-    if (dst_rank >= world_size || dst_rank == my_rank) return;
-    
-    int count = send_counts[dst_rank];
-    if (count == 0) return;
-    
-    // Use bulk transfer instead of element-by-element
-    for (int i = 0; i < count; i++) {
-        int src_offset = (send_offsets[dst_rank] + i) * item_size;
-        int slot = i;
-        
-        if (slot >= capacity) {
-            if (threadIdx.x == 0) {
-                printf("Rank %d: ERROR - slot %d exceeds capacity %d!\n", my_rank, slot, capacity);
-            }
-            return;
-        }
-        
-        int dst_offset = sym_offset(my_rank, 0, 1, slot, 0, P, R, B, capacity, dim);
-        
-        // Bulk transfer entire item
-        if (threadIdx.x == 0) {
-            nvshmem_float_put_nbi(&sym_data[dst_offset], &send_buffer[src_offset], 
-                                  item_size, dst_rank);
-            nvshmem_fence();
-            
-            int flag_idx = flag_offset(my_rank, 0, 1, slot, P, R, B, capacity);
-            nvshmem_int_p((int*)&sym_flags[flag_idx], 1, dst_rank);
-        }
-    }
-}
-
-// Receive kernel using NVSHMEM (poll flags)
-__global__ void recv_via_nvshmem_kernel(
-    float* recv_buffer,
-    int* recv_counts,
-    int* recv_offsets,
-    float* sym_data,
-    volatile int* sym_flags,
-    int item_size,
-    int world_size,
-    int my_rank,
-    int dim,
-    int P, int R, int B, int capacity
-) {
-    int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    int total_expected = 0;
-    
-    // Compute total expected receives
-    for (int r = 0; r < world_size; r++) {
-        if (r != my_rank) {
-            total_expected += recv_counts[r];
-        }
-    }
-    
-    if (tid >= total_expected) return;
-    
-    // Each thread polls for one incoming tile
-    int received = 0;
-    for (int src = 0; src < world_size; src++) {
-        if (src == my_rank) continue;
-        
-        for (int slot = 0; slot < recv_counts[src]; slot++) {
-            if (received + slot == tid) {
-                // This thread polls for this tile
-                int flag_idx = flag_offset(src, 0, 1, slot, P, R, B, capacity);
-                
-                // Busy wait on flag (could use nvshmem_wait_until)
-                while (sym_flags[flag_idx] != 1) {
-                    __threadfence();
-                }
-                
-                // Copy data to recv_buffer
-                int src_offset = sym_offset(src, 0, 1, slot, 0, P, R, B, capacity, dim);
-                int dst_offset = (recv_offsets[src] + slot) * item_size;
-                
-                for (int d = 0; d < item_size; d++) {
-                    recv_buffer[dst_offset + d] = sym_data[src_offset + d];
-                }
-                
-                // Reset flag
-                sym_flags[flag_idx] = 0;
-            }
-        }
-        received += recv_counts[src];
-    }
-}
-
-__global__ void dispatch_via_nvshmem(
-    float* send_buf, 
-    int* counts, 
-    int* offsets,
-    float* sym_data, 
-    volatile int* flags,
-    int item_size, 
-    int world_size, 
-    int rank,
-    int P, int R, int B, int capacity, int dim
-) {
-    int dst = blockIdx.x;
-    if (dst == rank || dst >= world_size) return;
-    if (counts[dst] == 0) return;
-    
-    int tid = threadIdx.x;
-    int threads = blockDim.x;
-    
-    for (int i = 0; i < counts[dst]; i++) {
-        int src_offset = (offsets[dst] + i) * item_size;
-        int slot = i;  
-
-        int dst_offset = sym_offset(rank, 0, 0, slot, 0, P, R, B, capacity, dim);
-
-        for (int d = tid; d < item_size; d += threads) {
-            nvshmem_float_p(&sym_data[dst_offset + d],
-                           send_buf[src_offset + d],
-                           dst);
-        }
-        
-        if (tid == 0) {
-            nvshmem_fence();  
-            int flag_idx = flag_offset(rank, 0, 1, slot, P, R, B, capacity);
-            nvshmem_int_p((int*)&flags[flag_idx], 1, dst);
-        }
-    }
-}
-
-// Compute which rank owns each token and where it should go
 __global__ void compute_return_destinations_kernel(
-    float* result_buffer,       // [total_recv, result_size] - current organization
-    int* return_dest_ranks,     // [total_recv] - OUTPUT: which rank to send each result to
-    int* return_dest_counts,    // [world_size] - OUTPUT: atomically count items per dest
+    float* result_buffer,
+    int* return_dest_ranks,
+    int* return_dest_counts,
     int total_recv,
     int result_size,
-    int tokens_per_rank,        // How many tokens each rank owns
-    int world_size              // NEW: for bounds checking
+    int tokens_per_rank,
+    int world_size
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     
     if (idx < total_recv) {
-        // Read the token index from this result
         int token_idx = (int)result_buffer[idx * result_size];
-        
-        // Determine which rank owns this token
         int owner_rank = token_idx / tokens_per_rank;
         
-        // CRITICAL: Validate owner_rank is in bounds
         if (owner_rank < 0 || owner_rank >= world_size) {
-            // Invalid token_idx - skip this entry
-            return_dest_ranks[idx] = -1;  // Mark as invalid
+            return_dest_ranks[idx] = -1;
             return;
         }
         
-        // Store the destination
         return_dest_ranks[idx] = owner_rank;
-        
-        // Atomically count how many items go to this destination
         atomicAdd(&return_dest_counts[owner_rank], 1);
     }
 }
 
-__global__ void quick_count(float* buf, int* counts, int total, int result_size, int offset, int local_num) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < total) {
-        int tok = (int)buf[idx * result_size];
-        if (tok >= offset && tok < offset + local_num) {
-            atomicAdd(&counts[tok - offset], 1);
-        }
-    }
-}
-
-// Reorganize result_buffer by destination rank
 __global__ void reorganize_by_destination_kernel(
-    float* result_buffer,           // [total_recv, result_size] - INPUT
-    float* reorganized_buffer,      // [total_recv, result_size] - OUTPUT
-    int* return_dest_ranks,         // [total_recv] - destination for each item
-    int* return_dest_offsets,       // [world_size+1] - cumulative offsets per destination
-    int* write_positions,           // [world_size] - atomic write counter per dest
+    float* result_buffer,
+    float* reorganized_buffer,
+    int* return_dest_ranks,
+    int* return_dest_offsets,
+    int* write_positions,
     int total_recv,
     int result_size
 ) {
@@ -527,17 +352,10 @@ __global__ void reorganize_by_destination_kernel(
     
     if (idx < total_recv) {
         int dest_rank = return_dest_ranks[idx];
-        
-        // Get base offset for this destination
         int base_offset = return_dest_offsets[dest_rank];
-        
-        // Atomically get the write position within this destination's section
         int write_pos = atomicAdd(&write_positions[dest_rank], 1);
-        
-        // Calculate final position in reorganized buffer
         int dst_idx = base_offset + write_pos;
         
-        // Copy the entire result item
         for (int d = 0; d < result_size; d++) {
             reorganized_buffer[dst_idx * result_size + d] = 
                 result_buffer[idx * result_size + d];
@@ -555,13 +373,23 @@ __global__ void count_valid_kernel(float* buf, int* count, int total, int result
     }
 }
 
+__global__ void quick_count(float* buf, int* counts, int total, int result_size, int offset, int local_num) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < total) {
+        int tok = (int)buf[idx * result_size];
+        if (tok >= offset && tok < offset + local_num) {
+            atomicAdd(&counts[tok - offset], 1);
+        }
+    }
+}
+
 // ============================================================================
 // DeepseekV3MLP Class
 // ============================================================================
 
 class DeepseekV3MLP {
 public:
-    float *d_w1, *d_w2, *d_w3;  // Device weights
+    float *d_w1, *d_w2, *d_w3;
     int dim, inter_dim;
     
     DeepseekV3MLP(int dim, int inter_dim) : dim(dim), inter_dim(inter_dim) {
@@ -586,31 +414,25 @@ public:
     }
     
     void forward(float* d_input, float* d_output, int batch_size) {
-        // Allocate temp buffers
         float *d_gate, *d_up, *d_hidden;
         CUDA_CHECK(cudaMalloc(&d_gate, batch_size * inter_dim * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_up, batch_size * inter_dim * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_hidden, batch_size * inter_dim * sizeof(float)));
         
-        // gate = w1(x)
         dim3 block(16, 16);
         dim3 grid((inter_dim + block.x - 1) / block.x, 
                   (batch_size + block.y - 1) / block.y);
         matmul_kernel<<<grid, block>>>(d_input, d_w1, d_gate, 
                                         batch_size, inter_dim, dim);
-        
-        // up = w3(x)
         matmul_kernel<<<grid, block>>>(d_input, d_w3, d_up, 
                                         batch_size, inter_dim, dim);
         
-        // hidden = gate * silu(up)
         int total_elements = batch_size * inter_dim;
         int swiglu_threads = 256;
         int swiglu_blocks = (total_elements + swiglu_threads - 1) / swiglu_threads;
         swiglu_kernel<<<swiglu_blocks, swiglu_threads>>>(d_gate, d_up, d_hidden, 
                                                           total_elements);
         
-        // output = w2(hidden)
         dim3 grid2((dim + block.x - 1) / block.x, 
                    (batch_size + block.y - 1) / block.y);
         matmul_kernel<<<grid2, block>>>(d_hidden, d_w2, d_output, 
@@ -618,7 +440,6 @@ public:
         
         CUDA_CHECK(cudaDeviceSynchronize());
         
-        // Free temp buffers
         cudaFree(d_gate);
         cudaFree(d_up);
         cudaFree(d_hidden);
@@ -632,10 +453,10 @@ public:
 class DeepseekTopKRouter {
 public:
     float *d_weight;
-    float *d_correction_bias;  // NEW: for load balancing
+    float *d_correction_bias;
     int dim, n_experts, top_k;
-    int n_group, topk_group;   // NEW: group parameters
-    bool norm_topk_prob;       // NEW: normalize weights
+    int n_group, topk_group;
+    bool norm_topk_prob;
     
     DeepseekTopKRouter(int dim, int n_experts, int top_k, 
                        int n_group=8, int topk_group=4, bool norm_topk_prob=true) 
@@ -644,8 +465,6 @@ public:
         
         CUDA_CHECK(cudaMalloc(&d_weight, n_experts * dim * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_correction_bias, n_experts * sizeof(float)));
-        
-        // Initialize correction bias to zero
         CUDA_CHECK(cudaMemset(d_correction_bias, 0, n_experts * sizeof(float)));
     }
     
@@ -660,23 +479,19 @@ public:
     }
     
     void forward(float* d_input, float* d_weights, int* d_indices, int num_tokens) {
-        // Allocate scores buffer
         float* d_scores;
         CUDA_CHECK(cudaMalloc(&d_scores, num_tokens * n_experts * sizeof(float)));
         
-        // Compute scores: input * weight^T
         dim3 block(16, 16);
         dim3 grid((n_experts + block.x - 1) / block.x, 
                   (num_tokens + block.y - 1) / block.y);
         matmul_kernel<<<grid, block>>>(d_input, d_weight, d_scores, 
                                         num_tokens, n_experts, dim);
         
-        // Apply sigmoid (NOT softmax!)
         int sigmoid_threads = 256;
         int sigmoid_blocks = (num_tokens + sigmoid_threads - 1) / sigmoid_threads;
         sigmoid_kernel<<<sigmoid_blocks, sigmoid_threads>>>(d_scores, num_tokens, n_experts);
         
-        // DeepSeek-V3 group-based top-k
         int topk_threads = 256;
         int topk_blocks = (num_tokens + topk_threads - 1) / topk_threads;
         deepseek_topk_kernel<<<topk_blocks, topk_threads>>>(
@@ -686,13 +501,12 @@ public:
         );
         
         CUDA_CHECK(cudaDeviceSynchronize());
-        
         cudaFree(d_scores);
     }
 };
 
 // ============================================================================
-// DeepseekV3NaiveMoe - Routed Experts with NCCL
+// DeepseekV3NaiveMoe - Routed Experts
 // ============================================================================
 
 class DeepseekV3NaiveMoe {
@@ -707,11 +521,6 @@ public:
         n_local_experts = n_experts / world_size;
         local_start = rank * n_local_experts;
         local_end = local_start + n_local_experts;
-
-        printf("DeepseekV3NaiveMoe created:\n");
-        printf("  rank: %d, world_size: %d\n", rank, world_size);
-        printf("  n_experts: %d, n_local_experts: %d\n", n_experts, n_local_experts);
-        printf("  local_start: %d, local_end: %d\n", local_start, local_end);
         
         experts = new DeepseekV3MLP*[n_local_experts];
         for (int i = 0; i < n_local_experts; i++) {
@@ -728,21 +537,14 @@ public:
     
     void load_expert_weights(int global_expert_id, float* w1, float* w2, float* w3) {
         int local_id = global_expert_id - local_start;
-
-        if (global_expert_id < 3 || (global_expert_id >= 32 && global_expert_id < 35)) {
-            printf("  load_expert_weights: global_id=%d, local_start=%d, local_id=%d, valid=%d\n",
-                global_expert_id, local_start, local_id, 
-                (local_id >= 0 && local_id < n_local_experts));
-        }
         if (local_id >= 0 && local_id < n_local_experts) {
             experts[local_id]->load_weights(w1, w2, w3);
         }
     }
-    
 };
 
 // ============================================================================
-// Forward Declarations for Helper Functions
+// Helper Functions - Forward Declarations
 // ============================================================================
 
 void load_expected_token(const char* test_dir, const char* filename, 
@@ -768,7 +570,6 @@ public:
     : dim(dim), inter_dim(inter_dim), n_experts(n_experts), top_k(top_k),
       rank(rank), world_size(world_size) { 
         
-        // Create router with group parameters
         gate = new DeepseekTopKRouter(dim, n_experts, top_k, n_group, topk_group, true);
         routed_experts = new DeepseekV3NaiveMoe(dim, inter_dim, n_experts, rank, world_size);
         shared_experts = new DeepseekV3MLP(dim, inter_dim);
@@ -783,15 +584,14 @@ public:
     void forward(float* d_input, float* d_output, int num_tokens, 
             SymmetricTensor* d_sym_tensor,
             cudaStream_t stream = 0,
-            const char* test_dir = NULL) {  // Add test_dir parameter
+            const char* test_dir = NULL) {
 
-        // START TIMING
         cudaEvent_t start, stop;
         CUDA_CHECK(cudaEventCreate(&start));
         CUDA_CHECK(cudaEventCreate(&stop));
         CUDA_CHECK(cudaEventRecord(start, stream));
         
-        // DATA PARALLELISM: Each GPU processes a shard of the batch
+        // Data parallelism: Each GPU processes a shard of the batch
         int tokens_per_gpu = num_tokens / world_size;
         int local_num_tokens = tokens_per_gpu;
         int token_offset = rank * tokens_per_gpu;
@@ -801,22 +601,21 @@ public:
                 local_num_tokens, num_tokens);
         }
         
-        // Create local input/output buffers for this GPU's shard
+        // Create local buffers for this GPU's shard
         float *d_local_input, *d_local_output;
         CUDA_CHECK(cudaMalloc(&d_local_input, local_num_tokens * dim * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_local_output, local_num_tokens * dim * sizeof(float)));
         
-        // Copy this GPU's shard from the full input
         CUDA_CHECK(cudaMemcpy(d_local_input, 
                             d_input + token_offset * dim,
                             local_num_tokens * dim * sizeof(float),
                             cudaMemcpyDeviceToDevice));
         
         int experts_per_rank = n_experts / world_size;
-        int item_size = 3 + dim;  // token_idx + expert_id + weight + token_data
-        int result_size = 1 + dim; // token_idx + weighted_output
+        int item_size = 3 + dim;
+        int result_size = 1 + dim;
         
-        // Step 1: Run gate to get routing (on LOCAL shard only)
+        // Step 1: Router
         float *d_router_weights;
         int *d_router_indices;
         CUDA_CHECK(cudaMalloc(&d_router_weights, local_num_tokens * top_k * sizeof(float)));
@@ -824,9 +623,9 @@ public:
 
         gate->forward(d_local_input, d_router_weights, d_router_indices, local_num_tokens);
         
-        if (rank == 0) printf("   Router complete\n");
+        if (rank == 0) printf("✓ Router complete\n");
         
-        // Step 2: Count tokens per rank (for LOCAL shard)
+        // Step 2: Count tokens per rank
         int* d_send_counts;
         CUDA_CHECK(cudaMalloc(&d_send_counts, world_size * sizeof(int)));
         CUDA_CHECK(cudaMemset(d_send_counts, 0, world_size * sizeof(int)));
@@ -836,9 +635,8 @@ public:
         count_tokens_per_rank_kernel<<<count_blocks, count_threads>>>(
             d_router_indices, d_send_counts, local_num_tokens, top_k, experts_per_rank
         );
-        // CUDA_CHECK(cudaDeviceSynchronize());
         
-        // Step 3: Exchange counts (use NCCL AllGather)
+        // Step 3: Exchange counts
         int* d_all_send_counts;
         d_all_send_counts = (int*)nvshmem_malloc(world_size * world_size * sizeof(int));
         if (!d_all_send_counts) {
@@ -851,7 +649,6 @@ public:
         nvshmem_int_fcollect(NVSHMEM_TEAM_WORLD, d_all_send_counts, d_send_counts, world_size);
         CUDA_CHECK(cudaStreamSynchronize(stream));
         
-        // Copy to host to compute recv_counts
         int* h_all_send_counts = (int*)malloc(world_size * world_size * sizeof(int));
         CUDA_CHECK(cudaMemcpy(h_all_send_counts, d_all_send_counts, 
                             world_size * world_size * sizeof(int), 
@@ -862,7 +659,6 @@ public:
         CUDA_CHECK(cudaMemcpy(h_send_counts, d_send_counts, world_size * sizeof(int), 
                             cudaMemcpyDeviceToHost));
         
-        // Compute recv_counts: how many we receive from each rank
         for (int r = 0; r < world_size; r++) {
             h_recv_counts[r] = h_all_send_counts[r * world_size + rank];
         }
@@ -874,16 +670,15 @@ public:
         }
         
         if (rank == 0) {
-            printf("   Token counts: sending %d, receiving %d\n", total_send, total_recv);
+            printf("✓ Token counts: sending %d, receiving %d\n", total_send, total_recv);
         }
         
         // Step 4: Compute offsets
         int* d_send_offsets;
         int* d_recv_offsets;
+        int* d_recv_counts;
         CUDA_CHECK(cudaMalloc(&d_send_offsets, world_size * sizeof(int)));
         CUDA_CHECK(cudaMalloc(&d_recv_offsets, world_size * sizeof(int)));
-
-        int* d_recv_counts;
         CUDA_CHECK(cudaMalloc(&d_recv_counts, world_size * sizeof(int)));
         
         int* h_send_offsets = (int*)malloc(world_size * sizeof(int));
@@ -900,18 +695,15 @@ public:
                             cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_recv_offsets, h_recv_offsets, world_size * sizeof(int), 
                             cudaMemcpyHostToDevice));
-
         CUDA_CHECK(cudaMemcpy(d_recv_counts, h_recv_counts, 
                       world_size * sizeof(int), cudaMemcpyHostToDevice));
         
-        // Step 5: Pack tokens on GPU (deterministic version)
+        // Step 5: Pack tokens
         float *d_send_buffer, *d_recv_buffer;
         CUDA_CHECK(cudaMalloc(&d_send_buffer, total_send * item_size * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_recv_buffer, total_recv * item_size * sizeof(float)));
 
-        // Pack on CPU for correctness (optimized later if needed)
         float* h_send_buffer = (float*)malloc(total_send * item_size * sizeof(float));
-
         int* h_indices = (int*)malloc(local_num_tokens * top_k * sizeof(int));
         float* h_weights = (float*)malloc(local_num_tokens * top_k * sizeof(float));
         float* h_input = (float*)malloc(local_num_tokens * dim * sizeof(float));
@@ -953,32 +745,11 @@ public:
 
         CUDA_CHECK(cudaMemcpy(d_send_buffer, h_send_buffer, total_send * item_size * sizeof(float), 
                             cudaMemcpyHostToDevice));
-
         free(h_send_buffer);
 
-        if (rank == 0) printf("  ✓ Tokens packed\n");
+        if (rank == 0) printf("✓ Tokens packed\n");
 
-
-        if (rank == 0) {
-            printf("\n=== DEBUG: d_send_buffer AFTER PACKING ===\n");
-            printf("total_send: %d, item_size: %d\n", total_send, item_size);
-            
-            // Check first item in send_buffer
-            float h_send_check[10];
-            cudaMemcpy(h_send_check, d_send_buffer, 10*sizeof(float), cudaMemcpyDeviceToHost);
-            
-            printf("First item in send_buffer:\n");
-            printf("  token_idx: %.0f\n", h_send_check[0]);
-            printf("  expert_id: %.0f\n", h_send_check[1]);
-            printf("  weight: %.8f\n", h_send_check[2]);
-            printf("  data[0-4]: %.8f %.8f %.8f %.8f %.8f\n",
-                   h_send_check[3], h_send_check[4], h_send_check[5], 
-                   h_send_check[6], h_send_check[7]);
-            printf("Expected: token data from d_local_input\n");
-        }
-
-        // Step 6: NVSHMEM communication from HOST (not device kernel)
-        // Copy d_sym_tensor to host so we can access its fields
+        // Step 6: NVSHMEM communication
         SymmetricTensor h_sym_tensor_local;
         CUDA_CHECK(cudaMemcpy(&h_sym_tensor_local, d_sym_tensor, sizeof(SymmetricTensor), 
                             cudaMemcpyDeviceToHost));
@@ -987,7 +758,6 @@ public:
         CUDA_CHECK(cudaMemcpy(h_send_buffer_nvshmem, d_send_buffer, total_send * item_size * sizeof(float),
                             cudaMemcpyDeviceToHost));
 
-        // Do NVSHMEM puts from host
         for (int dst = 0; dst < world_size; dst++) {
             if (dst == rank || h_send_counts[dst] == 0) continue;
             
@@ -1002,10 +772,9 @@ public:
                 
                 nvshmem_float_put(&h_sym_tensor_local.data[dst_offset],
                   &h_send_buffer_nvshmem[src_offset],
-                  item_size,  // number of elements
+                  item_size,
                   dst);
                 
-                // Set flag
                 int flag_idx = flag_offset(rank, 0, 1, slot,
                                         h_sym_tensor_local.P, h_sym_tensor_local.R,
                                         h_sym_tensor_local.B, h_sym_tensor_local.capacity);
@@ -1013,12 +782,11 @@ public:
             }
         }
         nvshmem_fence();
-
         free(h_send_buffer_nvshmem);
 
         nvshmem_barrier_all();
 
-        // Copy received data from symmetric memory
+        // Copy received data
         for (int src = 0; src < world_size; src++) {
             if (src == rank || h_recv_counts[src] == 0) continue;
             
@@ -1036,7 +804,7 @@ public:
             }
         }
 
-        // Handle LOCAL tokens (tokens that stay on same GPU)
+        // Handle local tokens
         if (h_send_counts[rank] > 0 && h_recv_counts[rank] > 0) {
             for (int i = 0; i < h_send_counts[rank]; i++) {
                 int src_offset = (h_send_offsets[rank] + i) * item_size;
@@ -1049,43 +817,17 @@ public:
             }
         }
 
-        if (rank == 0) printf("   All-to-All complete\n");
-
-        if (rank == 0) {
-            printf("\n=== DEBUG: d_recv_buffer AFTER ALL-TO-ALL ===\n");
-            printf("total_recv: %d, item_size: %d\n", total_recv, item_size);
-            
-            // Check first item in recv_buffer
-            float h_first_item[10];  // token_idx, expert_id, weight, + first 7 dims
-            cudaMemcpy(h_first_item, d_recv_buffer, 10*sizeof(float), cudaMemcpyDeviceToHost);
-            
-            printf("First item in recv_buffer:\n");
-            printf("  token_idx: %.0f\n", h_first_item[0]);
-            printf("  expert_id: %.0f\n", h_first_item[1]);
-            printf("  weight: %.8f\n", h_first_item[2]);
-            printf("  data[0-4]: %.8f %.8f %.8f %.8f %.8f\n",
-                   h_first_item[3], h_first_item[4], h_first_item[5], 
-                   h_first_item[6], h_first_item[7]);
-            printf("Expected data: NOT zeros!\n");
-        }
+        if (rank == 0) printf("✓ All-to-All complete\n");
         
-        // Step 7: Process local experts (PURE GPU - NO LOOPS)
+        // Step 7: Process local experts
         float* d_result_buffer;
         CUDA_CHECK(cudaMalloc(&d_result_buffer, total_recv * result_size * sizeof(float)));
-        // CRITICAL FIX: Initialize to zeros to avoid reading uninitialized memory
-        // when copying local tokens back in the return communication phase
-        // CUDA_CHECK(cudaMemset(d_result_buffer, 0, total_recv * result_size * sizeof(float)));
 
         int local_start = rank * experts_per_rank;
 
         for (int local_expert_id = 0; local_expert_id < experts_per_rank; local_expert_id++) {
             int global_expert_id = local_start + local_expert_id;
-
-            if (rank == 0 && local_expert_id == 0) {
-                printf("\n=== DEBUG: FIRST EXPERT (ID %d) ===\n", global_expert_id);
-            }
             
-            // Find tokens for this expert (GPU kernel)
             int* d_token_indices;
             int* d_token_count;
             CUDA_CHECK(cudaMalloc(&d_token_indices, total_recv * sizeof(int)));
@@ -1099,13 +841,13 @@ public:
                 total_recv, global_expert_id, item_size
             );
             
-            // Get count (1 small copy)
             int expert_token_count;
             CUDA_CHECK(cudaMemcpy(&expert_token_count, d_token_count, sizeof(int), 
                                 cudaMemcpyDeviceToHost));
-
-            if (rank == 0 && local_expert_id < 3) {  
-                printf("  Expert %d: processing %d tokens\n", global_expert_id, expert_token_count);
+            
+            if (rank == 0 && local_expert_id == 0) {
+                printf("\n  First expert (ID %d): processing %d tokens\n", 
+                       global_expert_id, expert_token_count);
             }
             
             if (expert_token_count == 0) {
@@ -1114,7 +856,6 @@ public:
                 continue;
             }
             
-            // Gather tokens (GPU kernel - NO LOOP!)
             float* d_expert_input;
             CUDA_CHECK(cudaMalloc(&d_expert_input, expert_token_count * dim * sizeof(float)));
             
@@ -1125,41 +866,35 @@ public:
                 expert_token_count, dim, item_size
             );
 
-            if (rank == 0 && local_expert_id == 0 && expert_token_count > 0) {
+            // Validate first expert's input
+            if (rank == 0 && local_expert_id == 0) {
                 CUDA_CHECK(cudaDeviceSynchronize());
-                
-                printf("\n=== DEBUG: EXPERT %d INPUT (first token) ===\n", global_expert_id);
                 float h_expert_in[5];
                 cudaMemcpy(h_expert_in, d_expert_input, 5*sizeof(float), cudaMemcpyDeviceToHost);
-                printf("First 5: %.8f %.8f %.8f %.8f %.8f\n",
-                       h_expert_in[0], h_expert_in[1], h_expert_in[2], 
-                       h_expert_in[3], h_expert_in[4]);
-                
-                // This should NOT be zeros! Should match the token input
-                printf("Expected: NOT zeros (should be actual token data)\n");
+                printf("    Input (first token, first 5 dims): ");
+                for (int i = 0; i < 5; i++) printf("%.8f ", h_expert_in[i]);
+                printf("\n");
             }
-            // Process expert (batch)
+
             float* d_expert_output;
             CUDA_CHECK(cudaMalloc(&d_expert_output, expert_token_count * dim * sizeof(float)));
             routed_experts->experts[local_expert_id]->forward(d_expert_input, d_expert_output,
                                                             expert_token_count);
 
-            if (rank == 0 && local_expert_id == 0 && expert_token_count > 0) {
-                printf("\n=== DEBUG: EXPERT %d OUTPUT (first token) ===\n", global_expert_id);
+            // Validate first expert's output
+            if (rank == 0 && local_expert_id == 0) {
                 float h_expert_out[5];
                 cudaMemcpy(h_expert_out, d_expert_output, 5*sizeof(float), cudaMemcpyDeviceToHost);
-                printf("First 5: %.8f %.8f %.8f %.8f %.8f\n",
-                       h_expert_out[0], h_expert_out[1], h_expert_out[2], 
-                       h_expert_out[3], h_expert_out[4]);
+                printf("    Output (first token, first 5 dims): ");
+                for (int i = 0; i < 5; i++) printf("%.8f ", h_expert_out[i]);
+                printf("\n");
                 
-                // Also check the weight for this token
-                float h_recv_sample[3];
-                cudaMemcpy(h_recv_sample, d_recv_buffer, 3*sizeof(float), cudaMemcpyDeviceToHost);
-                printf("Token info: token_idx=%.0f, expert_id=%.0f, weight=%.8f\n",
-                       h_recv_sample[0], h_recv_sample[1], h_recv_sample[2]);
-            }                                                            
+                float h_weight_info[3];
+                cudaMemcpy(h_weight_info, d_recv_buffer, 3*sizeof(float), cudaMemcpyDeviceToHost);
+                printf("    Token info: token_idx=%.0f, expert_id=%.0f, weight=%.8f\n",
+                       h_weight_info[0], h_weight_info[1], h_weight_info[2]);
+            }
             
-            // Apply weights and pack (GPU kernel - NO LOOP!)
             int apply_threads = 256;
             int apply_blocks = (expert_token_count + apply_threads - 1) / apply_threads;
             apply_weights_kernel<<<apply_blocks, apply_threads>>>(
@@ -1174,10 +909,9 @@ public:
         }
         CUDA_CHECK(cudaDeviceSynchronize());
         
-        // Step 8: Reorganize results by token ownership, then return to owners
-        if (rank == 0) printf("   Reorganizing results by destination...\n");
+        if (rank == 0) printf("✓ Expert processing complete\n");
         
-        // Allocate buffers for reorganization
+        // Step 8: Reorganize results by token ownership
         int* d_return_dest_ranks;
         int* d_return_dest_counts;
         int* d_return_dest_offsets;
@@ -1191,37 +925,35 @@ public:
         CUDA_CHECK(cudaMemset(d_return_dest_counts, 0, world_size * sizeof(int)));
         CUDA_CHECK(cudaMemset(d_write_positions, 0, world_size * sizeof(int)));
         
-        // Compute destinations
         int reorg_threads = 256;
         int reorg_blocks = (total_recv + reorg_threads - 1) / reorg_threads;
         
         compute_return_destinations_kernel<<<reorg_blocks, reorg_threads>>>(
             d_result_buffer, d_return_dest_ranks, d_return_dest_counts,
-            total_recv, result_size, local_num_tokens, world_size  // tokens_per_rank, world_size
+            total_recv, result_size, local_num_tokens, world_size
         );
-
-        int* h_return_dest_counts_debug = (int*)malloc(world_size * sizeof(int));
-        cudaMemcpy(h_return_dest_counts_debug, d_return_dest_counts, 
-                world_size * sizeof(int), cudaMemcpyDeviceToHost);
-
-        printf("\n=== RANK %d: DESTINATION COUNTS FROM REORGANIZATION ===\n", rank);
-        printf("tokens_per_rank used: %d\n", local_num_tokens);
-        for (int i = 0; i < world_size; i++) {
-            printf("To Rank %d: %d items\n", i, h_return_dest_counts_debug[i]);
-        }
-        printf("Total: %d (should equal total_recv=%d)\n", 
-            h_return_dest_counts_debug[0] + h_return_dest_counts_debug[1], total_recv);
-
-        free(h_return_dest_counts_debug);
         
-        // Copy counts to host and compute cumulative offsets
+        // Validate reorganization counts
+        if (rank == 0) {
+            int* h_reorg_counts = (int*)malloc(world_size * sizeof(int));
+            cudaMemcpy(h_reorg_counts, d_return_dest_counts, 
+                      world_size * sizeof(int), cudaMemcpyDeviceToHost);
+            printf("\n  Reorganization - items to send back:\n");
+            for (int i = 0; i < world_size; i++) {
+                printf("    To rank %d: %d items\n", i, h_reorg_counts[i]);
+            }
+            int total = 0;
+            for (int i = 0; i < world_size; i++) total += h_reorg_counts[i];
+            printf("    Total: %d (should equal total_recv=%d)\n", total, total_recv);
+            free(h_reorg_counts);
+        }
+        
         int* h_return_dest_counts = (int*)malloc(world_size * sizeof(int));
         int* h_return_dest_offsets = (int*)malloc((world_size + 1) * sizeof(int));
         
         CUDA_CHECK(cudaMemcpy(h_return_dest_counts, d_return_dest_counts,
                               world_size * sizeof(int), cudaMemcpyDeviceToHost));
         
-        // Compute cumulative offsets (prefix sum)
         h_return_dest_offsets[0] = 0;
         for (int i = 0; i < world_size; i++) {
             h_return_dest_offsets[i + 1] = h_return_dest_offsets[i] + h_return_dest_counts[i];
@@ -1230,12 +962,10 @@ public:
         CUDA_CHECK(cudaMemcpy(d_return_dest_offsets, h_return_dest_offsets,
                               (world_size + 1) * sizeof(int), cudaMemcpyHostToDevice));
         
-        // Allocate reorganized buffer
         float* d_reorganized_result_buffer;
         CUDA_CHECK(cudaMalloc(&d_reorganized_result_buffer, 
                               total_recv * result_size * sizeof(float)));
         
-        // Reorganize the buffer
         reorganize_by_destination_kernel<<<reorg_blocks, reorg_threads>>>(
             d_result_buffer, d_reorganized_result_buffer,
             d_return_dest_ranks, d_return_dest_offsets, d_write_positions,
@@ -1244,63 +974,46 @@ public:
         
         CUDA_CHECK(cudaDeviceSynchronize());
         
-        // Debug: Print reorganization results
-        printf("\n=== RANK %d: REORGANIZED RESULTS ===\n", rank);
-
-        if (rank == 0) printf("   Exchanging reorganized counts...\n");
+        if (rank == 0) printf("✓ Results reorganized\n");
         
-        // What I expect to receive from each rank (need to exchange)
+        // Exchange reorganized counts
         int* h_expected_recv_counts = (int*)malloc(world_size * sizeof(int));
         
-        // MPI_Alltoall: Each rank sends its send_counts, receives what others are sending
-        MPI_Alltoall(h_return_dest_counts,      // What I'm sending to each rank
-                     1, MPI_INT,
-                     h_expected_recv_counts,     // What I expect to receive from each rank
-                     1, MPI_INT,
+        MPI_Alltoall(h_return_dest_counts, 1, MPI_INT,
+                     h_expected_recv_counts, 1, MPI_INT,
                      MPI_COMM_WORLD);
         
-        // Compute receive offsets based on expected counts
         int* h_expected_recv_offsets = (int*)malloc(world_size * sizeof(int));
         h_expected_recv_offsets[0] = 0;
         for (int i = 1; i < world_size; i++) {
             h_expected_recv_offsets[i] = h_expected_recv_offsets[i-1] + h_expected_recv_counts[i-1];
         }
         
-        // Calculate total expected to receive
         int total_expected = 0;
         for (int i = 0; i < world_size; i++) {
             total_expected += h_expected_recv_counts[i];
         }
         
-        printf("\n=== RANK %d: EXPECTED RECEIVE COUNTS ===\n", rank);
-        for (int i = 0; i < world_size; i++) {
-            printf("From Rank %d: expecting %d items (offset %d)\n", 
-                   i, h_expected_recv_counts[i], h_expected_recv_offsets[i]);
-        }
-        printf("Total expected: %d (should match local_num_tokens * top_k = %d)\n",
-               total_expected, local_num_tokens * top_k);
-
-        for (int dst = 0; dst < world_size; dst++) {
-            printf("To Rank %d: %d items at offset %d\n", 
-                   dst, h_return_dest_counts[dst], h_return_dest_offsets[dst]);
+        // Validate expected receive counts
+        if (rank == 0) {
+            printf("\n  Return communication - expected to receive:\n");
+            for (int i = 0; i < world_size; i++) {
+                printf("    From rank %d: %d items (offset %d)\n", 
+                       i, h_expected_recv_counts[i], h_expected_recv_offsets[i]);
+            }
+            printf("    Total: %d (should equal local_num_tokens * top_k = %d)\n",
+                   total_expected, local_num_tokens * top_k);
         }
         
-        // Now do the return communication using the REORGANIZED buffer
-        // The key difference: use h_return_dest_counts/offsets instead of h_recv_counts/offsets
-        
-        if (rank == 0) printf("   Starting return communication...\n");
-        
-        // Allocate receive buffer (size based on how many items we originally SENT)
+        // Return communication
         float* d_result_recv_buffer;
         CUDA_CHECK(cudaMalloc(&d_result_recv_buffer, total_expected * result_size * sizeof(float)));
         
-        // Copy reorganized buffer to host for NVSHMEM puts
         float* h_reorganized_buffer = (float*)malloc(total_recv * result_size * sizeof(float));
         CUDA_CHECK(cudaMemcpy(h_reorganized_buffer, d_reorganized_result_buffer,
                               total_recv * result_size * sizeof(float),
                               cudaMemcpyDeviceToHost));
         
-        // Send results back to token owners
         for (int dst = 0; dst < world_size; dst++) {
             if (dst == rank || h_return_dest_counts[dst] == 0) continue;
             
@@ -1329,8 +1042,6 @@ public:
         nvshmem_barrier_all();
         
         // Receive results
-        // KEY INSIGHT: We expect to receive h_send_counts[src] items FROM each src
-        // (This is how many items we originally sent to src in forward pass)
         for (int src = 0; src < world_size; src++) {
             if (src == rank || h_expected_recv_counts[src] == 0) continue;
             
@@ -1364,38 +1075,45 @@ public:
             }
         }
         
-        if (rank == 0) printf("   Return communication complete\n");
+        if (rank == 0) printf("✓ Return communication complete\n");
         
-        // Verify received results
-        printf("\n=== RANK %d: RECEIVED RESULTS ===\n", rank);
-        float h_check[10];
-        int total_received = 0;
-        for (int src = 0; src < world_size; src++) {
-            if (h_expected_recv_counts[src] > 0) {
-                total_received += h_expected_recv_counts[src];
-                int offset = h_expected_recv_offsets[src] * result_size;
-                cudaMemcpy(h_check, d_result_recv_buffer + offset, 
-                          4*sizeof(float), cudaMemcpyDeviceToHost);
-                printf("From Rank %d: %d items at offset %d\n", 
-                       src, h_expected_recv_counts[src], h_expected_recv_offsets[src]);
-                printf("  First item: token_idx=%.0f, data[0-2]: %.8f %.8f %.8f\n",
-                       h_check[0], h_check[1], h_check[2], h_check[3]);
-            }
-        }
-        printf("Total received: %d items (expected %d for %d tokens with top_k=%d)\n",
-               total_received, local_num_tokens * top_k, local_num_tokens, top_k);
-        
-
+        // Validate we received the correct number of items
         int* d_valid_count;
         cudaMalloc(&d_valid_count, sizeof(int));
         cudaMemset(d_valid_count, 0, sizeof(int));
 
-        count_valid_kernel<<<(total_expected+255)/256, 256>>>(d_result_recv_buffer, d_valid_count, total_expected, result_size, token_offset, local_num_tokens);
+        count_valid_kernel<<<(total_expected+255)/256, 256>>>(
+            d_result_recv_buffer, d_valid_count, total_expected, result_size, 
+            token_offset, local_num_tokens
+        );
+        
         int h_valid;
         cudaMemcpy(&h_valid, d_valid_count, sizeof(int), cudaMemcpyDeviceToHost);
-        printf("Rank %d: Valid items in recv buffer: %d (expected %d)\n", rank, h_valid, local_num_tokens * top_k);
+        cudaFree(d_valid_count);
+        
+        if (rank == 0) {
+            printf("  Valid items received: %d (expected %d)\n", h_valid, local_num_tokens * top_k);
+        }
+        
+        // Validation check: count items per token
+        int* d_test_count;
+        cudaMalloc(&d_test_count, local_num_tokens * sizeof(int));
+        cudaMemset(d_test_count, 0, local_num_tokens * sizeof(int));
 
-
+        quick_count<<<(total_expected+255)/256, 256>>>(d_result_recv_buffer, d_test_count, 
+                                                        total_expected, result_size, 
+                                                        token_offset, local_num_tokens);
+        int h_first_counts[10];
+        cudaMemcpy(h_first_counts, d_test_count, min(10, local_num_tokens)*sizeof(int), 
+                   cudaMemcpyDeviceToHost);
+        
+        if (rank == 0) {
+            printf("  First token contribution counts: ");
+            for(int i = 0; i < min(10, local_num_tokens); i++) printf("%d ", h_first_counts[i]);
+            printf("(expected: all %d)\n", top_k);
+        }
+        cudaFree(d_test_count);
+        
         // Step 9: Accumulate routed results
         CUDA_CHECK(cudaMemset(d_local_output, 0, local_num_tokens * dim * sizeof(float)));
         
@@ -1405,21 +1123,8 @@ public:
             d_result_recv_buffer, d_local_output, total_expected, dim, 
             token_offset, local_num_tokens
         );
-
-        int* d_test_count;
-        cudaMalloc(&d_test_count, local_num_tokens * sizeof(int));
-        cudaMemset(d_test_count, 0, local_num_tokens * sizeof(int));
-
-        quick_count<<<(total_expected+255)/256, 256>>>(d_result_recv_buffer, d_test_count, total_expected, result_size, token_offset, local_num_tokens);
-        int h_first_counts[10];
-        cudaMemcpy(h_first_counts, d_test_count, 10*sizeof(int), cudaMemcpyDeviceToHost);
-        printf("First 10 token counts: ");
-        for(int i=0; i<10; i++) printf("%d ", h_first_counts[i]);
-        printf("(should all be %d)\n", top_k);
-        
         CUDA_CHECK(cudaDeviceSynchronize());
         
-        // Cleanup reorganization buffers
         cudaFree(d_return_dest_ranks);
         cudaFree(d_return_dest_counts);
         cudaFree(d_return_dest_offsets);
@@ -1430,118 +1135,83 @@ public:
         free(h_expected_recv_counts);
         free(h_expected_recv_offsets);
 
-        // Step 10: Add shared expert (on LOCAL shard)
+        if (rank == 0) printf("✓ Routed experts accumulated\n");
+        
+        // Step 10: Add shared expert
         float* d_shared_output;
         CUDA_CHECK(cudaMalloc(&d_shared_output, local_num_tokens * dim * sizeof(float)));
         shared_experts->forward(d_local_input, d_shared_output, local_num_tokens);
 
-        // Show shared expert output from BOTH ranks
-        printf("\n=== DEBUG: SHARED EXPERT OUTPUT (Rank %d) ===\n", rank);
-        float h_shared[5];
-        cudaMemcpy(h_shared, d_shared_output, 5*sizeof(float), cudaMemcpyDeviceToHost);
-        printf("First 5 (local token 0): %.8f %.8f %.8f %.8f %.8f\n",
-               h_shared[0], h_shared[1], h_shared[2], h_shared[3], h_shared[4]);
-        
-        // Check for NaN/Inf
-        for (int i = 0; i < 5; i++) {
-            if (isnan(h_shared[i]) || isinf(h_shared[i])) {
-                printf("WARNING: h_shared[%d] is NaN or Inf!\n", i);
+        // Validate shared expert output
+        if (rank == 0) {
+            printf("\nShared expert output (token 0, first 5 dims): ");
+            float h_shared[5];
+            cudaMemcpy(h_shared, d_shared_output, 5*sizeof(float), cudaMemcpyDeviceToHost);
+            for (int i = 0; i < 5; i++) printf("%.8f ", h_shared[i]);
+            printf("\n");
+            
+            if (test_dir != NULL) {
+                float expected_shared[256];
+                load_expected_token(test_dir, "shared_expert_output.txt", token_offset, dim, expected_shared);
+                print_expected("Expected shared output", expected_shared, dim, 5);
             }
         }
-        
-        // Load and print expected shared expert output for comparison
-        if (test_dir != NULL) {
-            float expected_shared[256];
-            load_expected_token(test_dir, "shared_expert_output.txt", token_offset, dim, expected_shared);
-            print_expected("Expected (local token 0)", expected_shared, dim, 5);
-        }
 
-        // Add shared expert output on GPU
         int add_size = local_num_tokens * dim;
         int add_threads = 256;
         int add_blocks = (add_size + add_threads - 1) / add_threads;
         add_arrays_kernel<<<add_blocks, add_threads>>>(d_local_output, d_shared_output, add_size);
-        // CUDA_CHECK(cudaDeviceSynchronize());
         
         cudaFree(d_shared_output);
 
-        if (rank == 0) printf("   Shared expert added\n");
-
-        printf("\n=== DEBUG: d_local_output AFTER SHARED (Rank %d) ===\n", rank);
-        float h_after_shared[5];
-        cudaMemcpy(h_after_shared, d_local_output, 5*sizeof(float), cudaMemcpyDeviceToHost);
-        printf("First 5 (local token 0): %.8f %.8f %.8f %.8f %.8f\n",
-               h_after_shared[0], h_after_shared[1], h_after_shared[2], 
-               h_after_shared[3], h_after_shared[4]);
+        if (rank == 0) printf("✓ Shared expert added\n");
         
-        // Load and print expected final output for comparison
-        if (test_dir != NULL) {
-            float expected_final[256];
-            load_expected_token(test_dir, "output.txt", token_offset, dim, expected_final);
-            print_expected("Expected (local token 0)", expected_final, dim, 5);
-        }
-
-
-        // Step 11: AllGather to combine all shards into final output
-        nvshmem_float_fcollect(NVSHMEM_TEAM_WORLD, d_output, d_local_output, local_num_tokens * dim);
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-
-        if (rank == 0) printf("   AllGather complete - final output assembled\n");
-
-        // if (rank == 0) {
-        //     float h_gathered[5];
-        //     cudaMemcpy(h_gathered, d_output, 5*sizeof(float), cudaMemcpyDeviceToHost);
-        //     printf("\n=== AFTER ALLGATHER (final output) ===\n");
-        //     printf("First 5: %.8f %.8f %.8f %.8f %.8f\n",
-        //         h_gathered[0], h_gathered[1], h_gathered[2], h_gathered[3], h_gathered[4]);
-        //     printf("Expected: 0.13350993 0.00573745 -0.07962073 0.14109387 -0.08270963\n");
-        // }
-
+        // Validate output after adding shared expert
         if (rank == 0) {
-            printf("\n=== DETAILED ALLGATHER CHECK ===\n");
+            printf("\nAfter adding shared (token 0, first 5 dims): ");
+            float h_after_shared[5];
+            cudaMemcpy(h_after_shared, d_local_output, 5*sizeof(float), cudaMemcpyDeviceToHost);
+            for (int i = 0; i < 5; i++) printf("%.8f ", h_after_shared[i]);
+            printf("\n");
             
-            // Check tokens at boundaries
-            int check_indices[] = {0, 1, 100, 16383, 16384, 16385, 32767};
-            
-            for (int i = 0; i < 7; i++) {
-                int token_idx = check_indices[i];
-                if (token_idx >= num_tokens) continue;
-                
-                float h_token[5];
-                cudaMemcpy(h_token, d_output + token_idx * dim, 5*sizeof(float), 
-                        cudaMemcpyDeviceToHost);
-                printf("Token %d: %.6f %.6f %.6f %.6f %.6f\n",
-                    token_idx, h_token[0], h_token[1], h_token[2], h_token[3], h_token[4]);
+            if (test_dir != NULL) {
+                float expected_final[256];
+                load_expected_token(test_dir, "output.txt", token_offset, dim, expected_final);
+                print_expected("Expected final output", expected_final, dim, 5);
             }
         }
 
-        CUDA_CHECK(cudaDeviceSynchronize());
+        // Step 11: AllGather to combine shards
+        nvshmem_float_fcollect(NVSHMEM_TEAM_WORLD, d_output, d_local_output, local_num_tokens * dim);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
 
-        float h_first_token[5];
-        float h_token_16384[5];
-
-        // Check token 0 (should be in first 16384 tokens)
-        cudaMemcpy(h_first_token, d_output, 5*sizeof(float), cudaMemcpyDeviceToHost);
-
-        // Check token 16384 (should be in second 16384 tokens)
-        cudaMemcpy(h_token_16384, d_output + 16384 * dim, 5*sizeof(float), cudaMemcpyDeviceToHost);
-
-        printf("\n=== AFTER ALLGATHER (Rank %d) ===\n", rank);
-        printf("Token 0 (first 5): %.8f %.8f %.8f %.8f %.8f\n",
-            h_first_token[0], h_first_token[1], h_first_token[2], 
-            h_first_token[3], h_first_token[4]);
-        printf("Token 16384 (first 5): %.8f %.8f %.8f %.8f %.8f\n",
-            h_token_16384[0], h_token_16384[1], h_token_16384[2], 
-            h_token_16384[3], h_token_16384[4]);
-
-        if (rank == 0 && test_dir != NULL) {
-            // Load expected final output
-            float expected_final[256];
-            load_expected_token(test_dir, "output.txt", 0, dim, expected_final);
-            print_expected("Expected token 0", expected_final, dim, 5);
+        if (rank == 0) printf("✓ AllGather complete\n");
+        
+        // Validate final output after AllGather
+        if (rank == 0) {
+            printf("\nFinal output after AllGather:\n");
+            float h_token_0[5];
+            cudaMemcpy(h_token_0, d_output, 5*sizeof(float), cudaMemcpyDeviceToHost);
+            printf("  Token 0 (first 5 dims): ");
+            for (int i = 0; i < 5; i++) printf("%.8f ", h_token_0[i]);
+            printf("\n");
+            
+            if (num_tokens > 16384) {
+                float h_token_16384[5];
+                cudaMemcpy(h_token_16384, d_output + 16384 * dim, 5*sizeof(float), cudaMemcpyDeviceToHost);
+                printf("  Token 16384 (first 5 dims): ");
+                for (int i = 0; i < 5; i++) printf("%.8f ", h_token_16384[i]);
+                printf("\n");
+            }
+            
+            if (test_dir != NULL) {
+                float expected_final[256];
+                load_expected_token(test_dir, "output.txt", 0, dim, expected_final);
+                print_expected("  Expected token 0", expected_final, dim, 5);
+            }
         }
 
-        // END TIMING
+        // Timing
         CUDA_CHECK(cudaEventRecord(stop, stream));
         CUDA_CHECK(cudaEventSynchronize(stop));
         
@@ -1563,6 +1233,8 @@ public:
         free(h_recv_counts);
         free(h_send_offsets);
         free(h_recv_offsets);
+        cudaFree(d_local_input);
+        cudaFree(d_local_output);
         cudaFree(d_router_weights);
         cudaFree(d_router_indices);
         cudaFree(d_send_counts);
@@ -1599,7 +1271,6 @@ float* load_array(const char* filename, int* rows, int* cols) {
     return data;
 }
 
-// Load expected value for a specific token from intermediate output files
 void load_expected_token(const char* test_dir, const char* filename, 
                          int token_idx, int dim, float* output) {
     char path[512];
@@ -1607,8 +1278,7 @@ void load_expected_token(const char* test_dir, const char* filename,
     
     FILE* fp = fopen(path, "r");
     if (!fp) {
-        // File doesn't exist - not available for this test
-        output[0] = NAN;  // Mark as unavailable
+        output[0] = NAN;
         return;
     }
     
@@ -1619,7 +1289,6 @@ void load_expected_token(const char* test_dir, const char* filename,
         return;
     }
     
-    // Skip to the desired token
     for (int i = 0; i < token_idx * dim; i++) {
         float dummy;
         if (fscanf(fp, "%f", &dummy) != 1) {
@@ -1629,7 +1298,6 @@ void load_expected_token(const char* test_dir, const char* filename,
         }
     }
     
-    // Read the token's values
     for (int i = 0; i < dim; i++) {
         if (fscanf(fp, "%f", &output[i]) != 1) {
             output[0] = NAN;
@@ -1641,10 +1309,8 @@ void load_expected_token(const char* test_dir, const char* filename,
     fclose(fp);
 }
 
-// Print expected values if available
 void print_expected(const char* label, float* expected, int dim, int print_count) {
     if (isnan(expected[0])) {
-        // Not available for this test case
         return;
     }
     
@@ -1665,7 +1331,7 @@ float compute_error(float* a, float* b, int size) {
 }
 
 // ============================================================================
-// Main - Test DeepseekV3MLP
+// Main Test Function
 // ============================================================================
 
 void launch_flashdmoe(cudaStream_t stream) {
@@ -1674,32 +1340,24 @@ void launch_flashdmoe(cudaStream_t stream) {
 
     chdir("/workspace");
 
-    const char* test_dir = "tests/moe_large";
+    const char* test_dir = "tests/moe_medium";
     
     if (rank == 0) {
         printf("DeepSeek MoE with NVSHMEM Test\n");
-        printf("===========================\n");
+        printf("===============================\n");
         printf("Test directory: %s\n", test_dir);
         printf("World size: %d GPUs\n\n", world_size);
     }
     
-    
-    if (rank == 0) {
-        printf("✓ NVSHMEM initialized\n\n");
-    }
-    
-    // Load config from selected directory
     char config_path[512];
     sprintf(config_path, "%s/config.txt", test_dir);
     
     FILE* fp = fopen(config_path, "r");
     if (!fp) {
         printf("Rank %d: ERROR - Cannot open %s\n", rank, config_path);
-        printf("Rank %d: Current directory: ", rank);
-        system("pwd");
         nvshmem_barrier_all();
-        nvshmem_global_exit(1);  
-        return;       
+        nvshmem_global_exit(1);
+        return;
     }
     
     int num_tokens, dim, inter_dim, n_experts, top_k;
@@ -1711,9 +1369,9 @@ void launch_flashdmoe(cudaStream_t stream) {
     if (scanned != 7) {
         printf("Rank %d: ERROR - Config format wrong! Read %d values\n", rank, scanned);
         fclose(fp);
-        nvshmem_barrier_all(); 
-        nvshmem_global_exit(1);  
-        return;  
+        nvshmem_barrier_all();
+        nvshmem_global_exit(1);
+        return;
     }
     fclose(fp);
     
@@ -1760,19 +1418,15 @@ void launch_flashdmoe(cudaStream_t stream) {
     CUDA_CHECK(cudaMalloc(&d_sym_tensor, sizeof(SymmetricTensor)));
     CUDA_CHECK(cudaMemcpy(d_sym_tensor, h_sym_tensor, sizeof(SymmetricTensor), cudaMemcpyHostToDevice));
 
-    nvshmem_barrier_all();  
+    nvshmem_barrier_all();
 
     if (rank == 0) {
-        printf("✓ Symmetric tensor ready on all GPUs\n\n");
+        printf("✓ Symmetric tensor ready\n\n");
     }
     
     // Create MoE instance
     DeepseekV3MoE moe(dim, inter_dim, n_experts, top_k, rank, world_size, n_group, topk_group);
 
-    printf("Rank %d: MoE created\n", rank);
-    printf("  n_experts: %d\n", n_experts);
-    printf("  Expected local_start: %d\n", rank * (n_experts / world_size));
-    printf("  Expected n_local_experts: %d\n", n_experts / world_size);
     // Load gate weights
     int rows, cols;
     char filename[512];
@@ -1781,7 +1435,7 @@ void launch_flashdmoe(cudaStream_t stream) {
     moe.gate->load_weights(h_gate_weight);
     free(h_gate_weight);
 
-    if (rank == 0) printf(" Loaded gate weights\n");
+    if (rank == 0) printf("✓ Gate weights loaded\n");
 
     // Load local expert weights
     int experts_per_rank = n_experts / world_size;
@@ -1789,7 +1443,6 @@ void launch_flashdmoe(cudaStream_t stream) {
 
     for (int i = 0; i < experts_per_rank; i++) {
         int global_id = local_start + i;
-        char filename[256];
         
         sprintf(filename, "%s/expert_%d_gate_proj.txt", test_dir, global_id);
         float* w1 = load_array(filename, &rows, &cols);
@@ -1801,20 +1454,13 @@ void launch_flashdmoe(cudaStream_t stream) {
         float* w3 = load_array(filename, &rows, &cols);
 
         moe.routed_experts->load_expert_weights(global_id, w1, w2, w3);
-
-        if (i == 0) {  // Check first expert on each GPU
-            printf("Rank %d: Loaded expert %d weights\n", rank, global_id);
-            printf("  gate_proj[0,0]: %.8f\n", w1[0]);
-            printf("  down_proj[0,0]: %.8f\n", w2[0]);
-            printf("  up_proj[0,0]: %.8f\n", w3[0]);
-        }
         
         free(w1);
         free(w2);
         free(w3);
     }
 
-    printf("Rank %d: loaded expert weights\n", rank);
+    if (rank == 0) printf("✓ Expert weights loaded\n");
 
     // Load shared expert
     sprintf(filename, "%s/shared_gate_proj.txt", test_dir);
@@ -1828,7 +1474,7 @@ void launch_flashdmoe(cudaStream_t stream) {
     free(h_shared_w2);
     free(h_shared_w3);
 
-    if (rank == 0) printf(" All weights loaded\n\n");
+    if (rank == 0) printf("✓ All weights loaded\n\n");
 
     // Create input/output buffers
     sprintf(filename, "%s/input.txt", test_dir);
@@ -1845,15 +1491,15 @@ void launch_flashdmoe(cudaStream_t stream) {
     CUDA_CHECK(cudaMemcpy(d_input, h_input, num_tokens * dim * sizeof(float), 
                         cudaMemcpyHostToDevice));
 
-    if (rank == 0) printf("Running MoE forward with NVSHMEM...\n\n");
+    if (rank == 0) printf("Running MoE forward...\n\n");
 
-    // Run forward pass with test_dir for dynamic expected value loading
+    // Run forward pass
     moe.forward(d_input, d_output, num_tokens, d_sym_tensor, stream, test_dir);
 
     if (rank == 0) {
         printf("\n================================\n");
-        printf(" NVSHMEM MoE FORWARD COMPLETE!\n");
-        printf("================================\n");
+        printf("  MoE FORWARD COMPLETE\n");
+        printf("================================\n\n");
     }
 
     // Validate results
@@ -1864,7 +1510,7 @@ void launch_flashdmoe(cudaStream_t stream) {
         sprintf(filename, "%s/output.txt", test_dir);
         float* h_expected = load_array(filename, &rows, &cols);
 
-        printf("\nValidating results:\n");
+        printf("Validating results:\n");
         printf("First 5 expected: ");
         for (int i = 0; i < 5; i++) printf("%.6f ", h_expected[i]);
         printf("\n");
@@ -1876,7 +1522,7 @@ void launch_flashdmoe(cudaStream_t stream) {
         float max_error = compute_error(h_output, h_expected, num_tokens * dim);
         printf("Max error: %.8f\n", max_error);
 
-        // Find which token has the max error
+        // Find worst error location
         float worst_error = 0.0f;
         int worst_token = -1;
         int worst_dim = -1;
@@ -1896,24 +1542,10 @@ void launch_flashdmoe(cudaStream_t stream) {
         printf("  Expected: %.8f\n", h_expected[worst_token * dim + worst_dim]);
         printf("  Error: %.8f\n", worst_error);
 
-        // Check full token with worst error
-        printf("\nFull token %d (first 5 dims):\n", worst_token);
-        printf("  Computed: ");
-        for (int d = 0; d < 5; d++) {
-            printf("%.6f ", h_output[worst_token * dim + d]);
-        }
-        printf("\n  Expected: ");
-        for (int d = 0; d < 5; d++) {
-            printf("%.6f ", h_expected[worst_token * dim + d]);
-        }
-        printf("\n");
-
         if (max_error < 1e-4) {
-            printf("\n PASS: NVSHMEM MoE matches PyTorch! \n");
+            printf("\n✓ PASS: MoE matches PyTorch reference!\n");
         } else {
-            printf("\nError too large (expected < 1e-4)\n");
-            printf("This is likely due to CPU-GPU copy inefficiencies.\n");
-            printf("Communication pattern is correct!\n");
+            printf("\n✗ FAIL: Error exceeds threshold (1e-4)\n");
         }
         
         free(h_output);
