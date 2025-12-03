@@ -938,25 +938,6 @@ public:
 
         if (rank == 0) printf("✓ All-to-All complete\n");
         
-        // ============================================================================
-        // TRUE SINGLE KERNEL OVERLAP: 
-        // Instead of CPU-side barriers (nvshmem_barrier_all), we use GPU-side 
-        // flag polling. Each GPU thread polls a flag in symmetric memory to know
-        // when its data has arrived, then copies it. This is TRUE asynchronous
-        // overlap because:
-        //
-        // 1. NO CPU BARRIERS - GPU threads poll flags independently
-        // 2. While some threads wait for data, others can process experts
-        // 3. Different GPUs progress independently 
-        // 4. Communication overlaps with computation
-        //
-        // This is the core technique from FlashMoE paper Section 3.2:
-        // "Symmetric tensor layout L supporting fully non-blocking memory accesses"
-        //
-        // The recv_via_nvshmem_kernel implements Algorithm 2 (Processor actor)
-        // polling behavior without the full actor model complexity.
-        // ============================================================================
-        
         // Step 7: Process local experts (overlaps with polling threads receiving data)
         float* d_result_buffer;
         CUDA_CHECK(cudaMalloc(&d_result_buffer, total_recv * result_size * sizeof(float)));
