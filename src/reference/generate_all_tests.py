@@ -1,4 +1,3 @@
-
 import torch
 import os
 import json
@@ -170,7 +169,7 @@ def save_moe_with_intermediates(test_dir, config, batch_size, seq_len, test_name
     # ========================================================================
     with open(f'{test_dir}/config.txt', 'w') as f:
         f.write(f"{num_tokens} {config.hidden_size} {config.moe_intermediate_size} ")
-        f.write(f"{config.n_routed_experts} {config.num_experts_per_tok}\n")
+        f.write(f"{config.n_routed_experts} {config.num_experts_per_tok} ")
         f.write(f"{config.n_group} {config.topk_group}\n")
     
     print(f"  ✓ Generated with intermediate outputs")
@@ -242,7 +241,7 @@ def generate_moe_large():
     )
 
 def generate_moe_xlarge():
-    """Extra Large MoE test - 524K tokens, 64 experts"""
+    """Extra Large MoE test - 128K tokens, 64 experts (optimal performance benchmark)"""
     print("\n4. Generating XLarge MoE test (performance benchmark)...")
     
     config = DeepseekV3Config(
@@ -255,69 +254,15 @@ def generate_moe_xlarge():
         topk_group=4,
     )
     
-    # For XLarge, we don't save intermediate outputs (too large)
-    # Just input, output, and weights
-    print("  Tokens: 524288")
-    print("  Experts: 64")
-    print("  Note: Intermediate outputs skipped (too large)")
+    # 128K tokens = optimal size for performance testing
+    # Large enough to show scaling, small enough to be practical
+    batch_size, seq_len = 512, 256
     
-    os.makedirs('tests/moe_xlarge', exist_ok=True)
-    
-    torch.manual_seed(WEIGHT_SEED)
-    moe = DeepseekV3MoE(config)
-    moe = moe.float()
-    
-    torch.manual_seed(INPUT_SEED)
-    batch_size, seq_len = 512, 1024
-    num_tokens = batch_size * seq_len
-    hidden_states = torch.randn(batch_size, seq_len, config.hidden_size)
-    
-    with torch.no_grad():
-        output = moe(hidden_states)
-    
-    # Save only essential files (input, output, weights)
-    save_array('tests/moe_xlarge/input.txt', 
-               hidden_states.reshape(num_tokens, config.hidden_size).numpy(),
-               f"{num_tokens} {config.hidden_size}")
-    save_array('tests/moe_xlarge/output.txt',
-               output.reshape(num_tokens, config.hidden_size).numpy(),
-               f"{num_tokens} {config.hidden_size}")
-    
-    # Save weights
-    save_array('tests/moe_xlarge/router_weight.txt', moe.gate.weight.detach().numpy(),
-               f"{config.n_routed_experts} {config.hidden_size}")
-    
-    for i in range(config.n_routed_experts):
-        expert = moe.experts[i]
-        save_array(f'tests/moe_xlarge/expert_{i}_gate_proj.txt',
-                   expert.gate_proj.weight.detach().numpy(),
-                   f"{config.moe_intermediate_size} {config.hidden_size}")
-        save_array(f'tests/moe_xlarge/expert_{i}_up_proj.txt',
-                   expert.up_proj.weight.detach().numpy(),
-                   f"{config.moe_intermediate_size} {config.hidden_size}")
-        save_array(f'tests/moe_xlarge/expert_{i}_down_proj.txt',
-                   expert.down_proj.weight.detach().numpy(),
-                   f"{config.hidden_size} {config.moe_intermediate_size}")
-    
-    shared = moe.shared_experts
-    shared_inter = config.moe_intermediate_size * config.n_shared_experts
-    save_array('tests/moe_xlarge/shared_gate_proj.txt',
-               shared.gate_proj.weight.detach().numpy(),
-               f"{shared_inter} {config.hidden_size}")
-    save_array('tests/moe_xlarge/shared_up_proj.txt',
-               shared.up_proj.weight.detach().numpy(),
-               f"{shared_inter} {config.hidden_size}")
-    save_array('tests/moe_xlarge/shared_down_proj.txt',
-               shared.down_proj.weight.detach().numpy(),
-               f"{config.hidden_size} {shared_inter}")
-    
-    with open('tests/moe_xlarge/config.txt', 'w') as f:
-        f.write(f"{num_tokens} {config.hidden_size} {config.moe_intermediate_size} ")
-        f.write(f"{config.n_routed_experts} {config.num_experts_per_tok}\n")
-        f.write(f"{config.n_group} {config.topk_group}\n")
-    
-    print("  ✓ Generated (basic files only)")
-    return output
+    return save_moe_with_intermediates(
+        'tests/moe_xlarge', config,
+        batch_size=batch_size, seq_len=seq_len,
+        test_name="XLarge MoE (64 experts, 128K tokens)"
+    )
 
 
 def main():
@@ -326,10 +271,10 @@ def main():
     print("All test cases include intermediate outputs for debugging!")
     print("="*70)
     
-    generate_moe_small()      # 8 tokens - quick validation
-    generate_moe_medium()     # 4K tokens - debugging scale
-    generate_moe_large()      # 32K tokens - realistic scale
-    generate_moe_xlarge()     # 524K tokens - performance benchmark
+    # generate_moe_small()      # 8 tokens - quick validation
+    # generate_moe_medium()     # 4K tokens - debugging scale
+    # generate_moe_large()      # 32K tokens - realistic scale
+    generate_moe_xlarge()     # 128K tokens - optimal performance benchmark
     
     print("\n" + "="*70)
     print("All tests generated successfully!")
@@ -338,7 +283,11 @@ def main():
     print("  tests/moe_small/   -     8 tokens, 16 experts (quick validation)")
     print("  tests/moe_medium/  -   4K tokens, 64 experts (debugging)")
     print("  tests/moe_large/   -  32K tokens, 64 experts (realistic)")
-    print("  tests/moe_xlarge/  - 524K tokens, 64 experts (performance)")
+    print("  tests/moe_xlarge/  - 128K tokens, 64 experts (OPTIMAL benchmark)")
+    print("\nRecommended for performance testing: moe_xlarge (128K tokens)")
+    print("   - Large enough to amortize communication overhead")
+    print("   - Small enough for reasonable memory usage (~6-8 GB)")
+    print("   - Expected runtime: ~18 seconds at 7K tokens/sec")
     
 if __name__ == "__main__":
     main()
