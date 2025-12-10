@@ -271,9 +271,9 @@ def main():
     print("All test cases include intermediate outputs for debugging!")
     print("="*70)
     
-    # generate_moe_small()      # 8 tokens - quick validation
-    # generate_moe_medium()     # 4K tokens - debugging scale
-    # generate_moe_large()      # 32K tokens - realistic scale
+    generate_moe_small()      # 8 tokens - quick validation
+    generate_moe_medium()     # 4K tokens - debugging scale
+    generate_moe_large()      # 32K tokens - realistic scale
     generate_moe_xlarge()     # 128K tokens - optimal performance benchmark
     
     print("\n" + "="*70)
