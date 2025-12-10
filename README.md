@@ -27,7 +27,6 @@ Tested on Modal A100-40GB GPUs with `moe_large` configuration.
 | GPUs | Tokens/GPU | Time (ms) | Throughput (tok/s) |
 |------|------------|-----------|-------------------|
 | 2    | 16,384     | 3,750     | 8,736          |
-| 4    | 8,192      | 4,755     | 6,891           |
 
 ## Test Configurations
 
