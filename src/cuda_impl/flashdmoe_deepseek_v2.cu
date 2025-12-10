@@ -28,7 +28,7 @@ __device__ __host__ inline int flag_offset(
 // CUDA Kernels for DeepseekV3MLP
 // ============================================================================
 
-// Device helper: Matrix multiply C = A * B^T
+// Device helper: Optimized Matrix multiply C = A * B^T
 __device__ void matmul_device(float* A, float* B, float* C, int M, int N, int K) {
     int idx = threadIdx.x;
     
@@ -38,9 +38,33 @@ __device__ void matmul_device(float* A, float* B, float* C, int M, int N, int K)
         int col = i % N;
         
         float sum = 0.0f;
-        for (int k = 0; k < K; k++) {
+        
+        // Tile the K dimension for better cache reuse (no shared memory needed)
+        const int TILE = 4;
+        int k;
+        for (k = 0; k + TILE - 1 < K; k += TILE) {
+            // Unroll small tile for register reuse
+            float a0 = A[row * K + k];
+            float a1 = A[row * K + k + 1];
+            float a2 = A[row * K + k + 2];
+            float a3 = A[row * K + k + 3];
+            
+            float b0 = B[col * K + k];
+            float b1 = B[col * K + k + 1];
+            float b2 = B[col * K + k + 2];
+            float b3 = B[col * K + k + 3];
+            
+            sum += a0 * b0;
+            sum += a1 * b1;
+            sum += a2 * b2;
+            sum += a3 * b3;
+        }
+        
+        // Handle remaining elements
+        for (; k < K; k++) {
             sum += A[row * K + k] * B[col * K + k];
         }
+        
         C[row * N + col] = sum;
     }
 }
@@ -704,18 +728,19 @@ __global__ void flashdmoe_main_kernel(
     int inter_dim,
     int item_size,
     int result_size,
-    char* global_scratchpad
+    char* global_scratchpad,
+    int max_tokens_per_expert
 ) {
     int expert_id = blockIdx.x;
     if (expert_id >= experts_per_rank) return;
     
     int global_expert_id = local_start + expert_id;
     
-    // Calculate workspace offsets for this expert
+    // Calculate workspace offsets for this expert (using per-expert budget)
     size_t align = 256;
-    size_t idx_size = (total_recv * sizeof(int) + align - 1) / align * align;
-    size_t dim_size = (total_recv * dim * sizeof(float) + align - 1) / align * align;
-    size_t inter_size = (total_recv * inter_dim * sizeof(float) + align - 1) / align * align;
+    size_t idx_size = (max_tokens_per_expert * sizeof(int) + align - 1) / align * align;
+    size_t dim_size = (max_tokens_per_expert * dim * sizeof(float) + align - 1) / align * align;
+    size_t inter_size = (max_tokens_per_expert * inter_dim * sizeof(float) + align - 1) / align * align;
     
     size_t expert_stride = idx_size + sizeof(int) + 2 * dim_size + 3 * inter_size;
     
@@ -744,6 +769,19 @@ __global__ void flashdmoe_main_kernel(
     
     int my_token_count = *token_count;
     if (my_token_count == 0) return;
+    
+    // Safety check: clamp token count to budget to prevent overflow
+    if (my_token_count > max_tokens_per_expert) {
+        if (threadIdx.x == 0) {
+            printf("WARNING: Expert %d got %d tokens (budget %d), clamping\n",
+                   global_expert_id, my_token_count, max_tokens_per_expert);
+        }
+        my_token_count = max_tokens_per_expert;
+        if (threadIdx.x == 0) {
+            *token_count = my_token_count;
+        }
+    }
+    __syncthreads();
     
     // Gather tokens
     gather_expert_tokens_device(
@@ -858,6 +896,14 @@ public:
         
         if (rank == 0) printf("✓ Router complete\n");
         
+        cudaEvent_t ev_router_end, ev_comm_start, ev_comm_end, ev_compute_end, ev_return_end;
+        CUDA_CHECK(cudaEventCreate(&ev_router_end));
+        CUDA_CHECK(cudaEventCreate(&ev_comm_start));
+        CUDA_CHECK(cudaEventCreate(&ev_comm_end));
+        CUDA_CHECK(cudaEventCreate(&ev_compute_end));
+        CUDA_CHECK(cudaEventCreate(&ev_return_end));
+        CUDA_CHECK(cudaEventRecord(ev_router_end, stream));
+        
         // Step 2: Count tokens per rank
         int* d_send_counts;
         CUDA_CHECK(cudaMalloc(&d_send_counts, world_size * sizeof(int)));
@@ -905,6 +951,22 @@ public:
         if (rank == 0) {
             printf("✓ Token counts: sending %d, receiving %d\n", total_send, total_recv);
         }
+        
+        // Print load balance info across all ranks
+        int* all_recv_counts = (int*)malloc(world_size * sizeof(int));
+        for (int r = 0; r < world_size; r++) {
+            all_recv_counts[r] = h_all_send_counts[r * world_size + r];
+        }
+        
+        if (rank == 0) {
+            printf("  Load balance (tokens per rank):\n");
+            for (int r = 0; r < world_size; r++) {
+                printf("    Rank %d: %d tokens (%.1f%% of total)\n", 
+                       r, all_recv_counts[r], 
+                       100.0f * all_recv_counts[r] / (total_send * world_size));
+            }
+        }
+        free(all_recv_counts);
         
         // Step 4: Compute offsets
         int* d_send_offsets;
@@ -1035,6 +1097,8 @@ public:
             );
         }
 
+        CUDA_CHECK(cudaEventRecord(ev_comm_end, stream));
+
         // Handle LOCAL tokens (same rank communication)
         if (h_send_counts[rank] > 0 && h_recv_counts[rank] > 0) {
             for (int i = 0; i < h_send_counts[rank]; i++) {
@@ -1050,6 +1114,8 @@ public:
         
         free(h_send_buffer_nvshmem);
 
+        CUDA_CHECK(cudaEventRecord(ev_comm_start, stream));
+        
         if (rank == 0) printf("✓ All-to-All complete\n");
         
         // ============================================================================
@@ -1099,17 +1165,20 @@ public:
         CUDA_CHECK(cudaMemcpy(d_w2_ptrs, h_w2_ptrs, experts_per_rank * sizeof(float*), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_w3_ptrs, h_w3_ptrs, experts_per_rank * sizeof(float*), cudaMemcpyHostToDevice));
 
-        // Allocate global scratchpad
+        // Allocate global scratchpad with per-expert budget (2x average for safety)
+        int max_tokens_per_expert = (total_recv / experts_per_rank + 1) * 2;
         size_t align = 256;
-        size_t idx_size = (total_recv * sizeof(int) + align - 1) / align * align;
-        size_t dim_size = (total_recv * dim * sizeof(float) + align - 1) / align * align;
-        size_t inter_size = (total_recv * inter_dim * sizeof(float) + align - 1) / align * align;
+        size_t idx_size = (max_tokens_per_expert * sizeof(int) + align - 1) / align * align;
+        size_t dim_size = (max_tokens_per_expert * dim * sizeof(float) + align - 1) / align * align;
+        size_t inter_size = (max_tokens_per_expert * inter_dim * sizeof(float) + align - 1) / align * align;
         
         size_t bytes_per_expert = idx_size + sizeof(int) + 2 * dim_size + 3 * inter_size;
         size_t total_scratch_bytes = bytes_per_expert * experts_per_rank;
         
         if (rank == 0) {
-            printf("\n  Allocating %.2f MB global scratchpad...\n", total_scratch_bytes / 1024.0 / 1024.0);
+            printf("\n  Per-expert budget: %d tokens (avg: %d)\n", 
+                   max_tokens_per_expert, total_recv / experts_per_rank);
+            printf("  Allocating %.2f MB global scratchpad...\n", total_scratch_bytes / 1024.0 / 1024.0);
             printf("  Launching fused kernel: %d blocks...\n", experts_per_rank);
         }
         
@@ -1121,9 +1190,11 @@ public:
             d_w1_ptrs, d_w2_ptrs, d_w3_ptrs,
             local_start, experts_per_rank, total_recv,
             dim, inter_dim, item_size, result_size,
-            d_global_scratch
+            d_global_scratch,
+            max_tokens_per_expert
         );
         
+        CUDA_CHECK(cudaEventRecord(ev_compute_end, stream));
         CUDA_CHECK(cudaDeviceSynchronize());
         
         CUDA_CHECK(cudaFree(d_global_scratch));
@@ -1329,6 +1400,8 @@ public:
         
         if (rank == 0) printf("✓ Return communication complete\n");
         
+        CUDA_CHECK(cudaEventRecord(ev_return_end, stream));
+        
         // Validate we received the correct number of items
         int* d_valid_count;
         cudaMalloc(&d_valid_count, sizeof(int));
@@ -1476,10 +1549,32 @@ public:
             printf("\nTime: %.3f ms\n", milliseconds);
             printf("Throughput: %.0f tokens/sec\n", 
                 (num_tokens * 1000.0f) / milliseconds);
+            
+            // Detailed breakdown
+            float t_comm_setup, t_comm_recv, t_compute, t_return;
+            CUDA_CHECK(cudaEventElapsedTime(&t_comm_setup, ev_router_end, ev_comm_start));
+            CUDA_CHECK(cudaEventElapsedTime(&t_comm_recv, ev_comm_start, ev_comm_end));
+            CUDA_CHECK(cudaEventElapsedTime(&t_compute, ev_comm_end, ev_compute_end));
+            CUDA_CHECK(cudaEventElapsedTime(&t_return, ev_compute_end, ev_return_end));
+            
+            printf("\nTiming Breakdown:\n");
+            printf("  Communication setup: %.3f ms (%.1f%%)\n", 
+                   t_comm_setup, 100.0f * t_comm_setup / milliseconds);
+            printf("  Receive polling:     %.3f ms (%.1f%%)\n", 
+                   t_comm_recv, 100.0f * t_comm_recv / milliseconds);
+            printf("  Expert compute:      %.3f ms (%.1f%%)\n", 
+                   t_compute, 100.0f * t_compute / milliseconds);
+            printf("  Return comm:         %.3f ms (%.1f%%)\n", 
+                   t_return, 100.0f * t_return / milliseconds);
         }
         
         CUDA_CHECK(cudaEventDestroy(start));
         CUDA_CHECK(cudaEventDestroy(stop));
+        CUDA_CHECK(cudaEventDestroy(ev_router_end));
+        CUDA_CHECK(cudaEventDestroy(ev_comm_start));
+        CUDA_CHECK(cudaEventDestroy(ev_comm_end));
+        CUDA_CHECK(cudaEventDestroy(ev_compute_end));
+        CUDA_CHECK(cudaEventDestroy(ev_return_end));
         
         // Cleanup
         free(h_all_send_counts);
