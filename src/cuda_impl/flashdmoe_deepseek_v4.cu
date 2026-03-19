@@ -2515,13 +2515,6 @@ public:
         free(h_all_return_counts);
         cudaFree(d_return_dest_counts_device);
         nvshmem_free(d_all_return_counts);
-        cudaFree(d_return_dest_ranks);
-        cudaFree(d_return_dest_counts);
-        cudaFree(d_return_dest_offsets);
-        cudaFree(d_write_positions);
-        cudaFree(d_reorganized_result_buffer);
-        cudaFree(d_expected_recv_counts);
-        cudaFree(d_expected_recv_offsets);
         cudaFree(d_local_input);
         cudaFree(d_local_output);
         cudaFree(d_router_weights);

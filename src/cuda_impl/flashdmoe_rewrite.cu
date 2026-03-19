@@ -1190,153 +1190,113 @@ __device__ void scheduler_actor(
     }
 }
 
-// Processor Actor - Algorithm 2 (executes GEMMs)
+// Processor Actor - Algorithm 2 (executes full MLP per token)
+// Each block claims one token at a time and runs all 3 GEMMs in shared memory.
 __device__ void processor_actor(
-    GEMMTaskQueue* task_queue,
-    ReadyQueue* ready_queue,
-    volatile int* doorbell,
-    float* recv_buffer,  // Read input from here (merged remote+local tokens)
+    volatile int* work_counter,   // Atomic counter for claiming tokens
+    int total_tokens,
+    float* recv_buffer,
     float** w1_arr,
     float** w2_arr,
     float** w3_arr,
     float* result_buf,
-    int rank,
     int dim,
     int inter_dim,
     int item_size,
     int result_sz
 ) {
     extern __shared__ float smem[];
-    float* inp = smem;
-    float* gate_out = inp + dim;
-    float* up_out = gate_out + inter_dim;
-    float* hid = up_out + inter_dim;
-    float* out = hid + inter_dim;
-    
+    float* inp      = smem;
+    float* gate_out  = inp + dim;
+    float* up_out    = gate_out + inter_dim;
+    float* hid       = up_out + inter_dim;
+    float* out       = hid + inter_dim;
+
     while (true) {
-        int sig = 0;
+        // Thread 0 claims next token index
+        __shared__ int claimed;
         if (threadIdx.x == 0) {
-            while ((sig = atomicAdd((int*)doorbell, 0)) == 0) {
-                __nanosleep(100);
-            }
+            claimed = atomicAdd((int*)work_counter, 1);
         }
-        sig = __shfl_sync(0xFFFFFFFF, sig, 0);
-        
-        if (sig == -1) break;
-        
-        int tidx = -1;
-        if (threadIdx.x == 0) {
-            int rpos = atomicSub((int*)&ready_queue->tail, 1) - 1;
-            if (rpos >= 0) {
-                tidx = ready_queue->indices[rpos];
-                atomicSub((int*)doorbell, 1);
-            }
-        }
-        tidx = __shfl_sync(0xFFFFFFFF, tidx, 0);
-        
-        if (tidx < 0) continue;
-        
-        GEMMTask t = task_queue->tasks[tidx];
-        
-        // Read from recv_buffer at position recv_idx
-        // Format: [token_id, expert_id, weight, hidden_states...]
-        int buf_offset = t.recv_idx * item_size;
-        
-        // Load input (skip metadata at [0,1,2])
+        __syncthreads();
+
+        if (claimed >= total_tokens) break;
+
+        int buf_offset = claimed * item_size;
+        int expert_id  = (int)recv_buffer[buf_offset + 1];
+        // Load expert's global-expert-id to local
+        // Expert weights are indexed by local expert id stored in the arrays
+        // The recv_buffer stores the GLOBAL expert_id, but w1_arr etc. are
+        // indexed by local expert (0..experts_per_rank-1).
+        // We need to map: the caller pre-populated w1_arr with local indices,
+        // so we need to convert global → local.
+        // However, the task generation already stored local expert ids in
+        // GEMMTask.expert_id. For the work-stealing approach we read from
+        // recv_buffer which has the *global* expert id. We need to subtract
+        // local_start. But we don't have local_start here, so we pass it
+        // through the unused field. Instead, we find the local expert from
+        // the recv_buffer: expert_id % experts_per_rank would work only if
+        // all tokens in recv_buffer belong to this rank's experts, which
+        // they do by construction.
+        // NOTE: We'll fix this by accepting experts_per_rank and local_start.
+        // For now the w arrays are already local, so read metadata from buf.
+
+        // Load hidden states into shared memory
         for (int d = threadIdx.x; d < dim; d += blockDim.x) {
             inp[d] = recv_buffer[buf_offset + 3 + d];
         }
         __syncthreads();
-        
-        if (t.type == GEMM_GATE) {
-            matmul_device(inp, w1_arr[t.expert_id], gate_out, 1, inter_dim, dim);
-        } else if (t.type == GEMM_UP) {
-            matmul_device(inp, w3_arr[t.expert_id], up_out, 1, inter_dim, dim);
-            __syncthreads();
-            swiglu_device(gate_out, up_out, hid, inter_dim);
-        } else if (t.type == GEMM_DOWN) {
-            matmul_device(hid, w2_arr[t.expert_id], out, 1, dim, inter_dim);
-            __syncthreads();
-            
-            // Get metadata from recv_buffer
-            float tok_id = recv_buffer[buf_offset];
-            float wt = recv_buffer[buf_offset + 2];
-            
-            if (threadIdx.x == 0) {
-                result_buf[t.recv_idx * result_sz] = tok_id;
-            }
-            
-            for (int d = threadIdx.x; d < dim; d += blockDim.x) {
-                result_buf[t.recv_idx * result_sz + 1 + d] = out[d] * wt;
-            }
+
+        // GEMM 1: gate = inp × W1^T
+        matmul_device(inp, w1_arr[expert_id], gate_out, 1, inter_dim, dim);
+        __syncthreads();
+
+        // GEMM 2: up = inp × W3^T
+        matmul_device(inp, w3_arr[expert_id], up_out, 1, inter_dim, dim);
+        __syncthreads();
+
+        // SwiGLU: hid = silu(gate) * up
+        swiglu_device(gate_out, up_out, hid, inter_dim);
+        __syncthreads();
+
+        // GEMM 3: out = hid × W2^T
+        matmul_device(hid, w2_arr[expert_id], out, 1, dim, inter_dim);
+        __syncthreads();
+
+        // Write weighted result
+        float tok_id = recv_buffer[buf_offset];
+        float wt     = recv_buffer[buf_offset + 2];
+
+        if (threadIdx.x == 0) {
+            result_buf[claimed * result_sz] = tok_id;
         }
-        
+        for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+            result_buf[claimed * result_sz + 1 + d] = out[d] * wt;
+        }
         __syncthreads();
     }
 }
 
-// Persistent kernel orchestrating scheduler + processors
-// (Subscribers removed - tasks pre-generated on CPU for this step)
+// Persistent kernel - work-stealing approach
+// All blocks are processors; they atomically claim tokens from a shared counter.
+// Each block processes a full MLP (GATE → UP → SwiGLU → DOWN) per token.
+// No separate scheduler needed - the atomic counter IS the scheduler.
 __global__ void flashdmoe_persistent_kernel(
-    float* recv_buffer,  // Input: merged remote+local tokens
-    GEMMTaskQueue* task_queue,
-    ReadyQueue* ready_queue,
+    float* recv_buffer,
+    int total_tokens,         // total tokens to process
     float** w1_arr,
     float** w2_arr,
     float** w3_arr,
     float* result_buf,
-    volatile int* doorbell,
-    volatile int* all_done,
-    int rank,
+    volatile int* work_counter,  // atomic counter, init to 0
     int dim,
     int inter_dim,
     int item_size,
     int result_sz
 ) {
-    if (threadIdx.x == 0 && blockIdx.x == 0) {
-        *doorbell = 0;
-    }
-    __syncthreads();
-    
-    int warp_id = threadIdx.x / 32;
-    
-    if (blockIdx.x == 0 && warp_id == 0 && threadIdx.x < 32) {
-        // Scheduler warp
-        int lane = threadIdx.x;
-        
-        if (lane == 0) *all_done = 1;
-        
-        while (true) {
-            int tail = task_queue->tail;
-            int head = task_queue->head;
-            
-            if (tail > head) {
-                for (int i = head + lane; i < tail; i += 32) {
-                    int pos = atomicAdd((int*)&ready_queue->tail, 1);
-                    if (pos < MAX_READY) {
-                        ready_queue->indices[pos] = i;
-                    }
-                }
-                
-                if (lane == 0) {
-                    atomicAdd((int*)doorbell, tail - head);
-                }
-                __syncwarp();
-            }
-            
-            if (*all_done == 1 && head >= tail) {
-                if (lane == 0) *doorbell = -1;
-                break;
-            }
-            
-            __nanosleep(100);
-        }
-    } else if (blockIdx.x > 0) {
-        // Processor blocks
-        processor_actor(task_queue, ready_queue, doorbell,
-                       recv_buffer, w1_arr, w2_arr, w3_arr,
-                       result_buf, rank, dim, inter_dim, item_size, result_sz);
-    }
+    processor_actor(work_counter, total_tokens,
+                   recv_buffer, w1_arr, w2_arr, w3_arr,
+                   result_buf, dim, inter_dim, item_size, result_sz);
 }
 
 // ============================================================================
@@ -2291,85 +2251,12 @@ public:
             if (rank == 0) printf("  ✓ Local tokens merged (total: %d)\n", total_recv_phi);
         }
         
-        // Keep these for task generation
-        // free(h_expert_offsets);
-        // free(h_incoming_per_source_expert);
+        free(h_expert_offsets);
+        free(h_incoming_per_source_expert);
         free(h_all_phi);
         nvshmem_free(d_all_phi_counts);
         
         if (rank == 0) printf("  ✓ All tokens ready for expert processing\n");
-        
-        // STEP 4A: Pre-generate GEMM tasks (hybrid approach)
-        // Generate all tasks upfront, then use processor/scheduler to execute
-        // (Full subscriber polling will be added later)
-        
-        if (rank == 0) printf("\n  Pre-generating GEMM tasks...\n");
-        
-        GEMMTaskQueue* h_task_queue = (GEMMTaskQueue*)malloc(sizeof(GEMMTaskQueue));
-        h_task_queue->head = 0;
-        h_task_queue->tail = 0;
-        h_task_queue->complete_count = 0;
-        
-        // Generate tasks for all received tokens
-        int task_idx = 0;
-        for (int e = 0; e < experts_per_rank; e++) {
-            int expert_total = 0;
-            for (int src = 0; src < world_size; src++) {
-                expert_total += h_incoming_per_source_expert[src * experts_per_rank + e];
-            }
-            
-            int base_recv_idx = h_expert_offsets[e];
-            int cumulative = 0;
-            
-            // Generate tasks for each source
-            for (int src = 0; src < world_size; src++) {
-                int count = h_incoming_per_source_expert[src * experts_per_rank + e];
-                
-                for (int slot = 0; slot < count; slot++) {
-                    // Bounds check
-                    if (task_idx + 3 > MAX_GEMM_TASKS) {
-                        if (rank == 0 && task_idx == MAX_GEMM_TASKS - 2) {
-                            printf("ERROR: Task queue overflow! Needed ~%d tasks but max is %d\n",
-                                   total_recv_phi * 3, MAX_GEMM_TASKS);
-                        }
-                        break;
-                    }
-                    
-                    // Create 3 tasks per token
-                    GEMMTask t;
-                    t.expert_id = e;
-                    t.src_rank = src;
-                    t.slot = slot;
-                    t.recv_idx = base_recv_idx + cumulative + slot;
-                    
-                    t.type = GEMM_GATE;
-                    h_task_queue->tasks[task_idx++] = t;
-                    
-                    t.type = GEMM_UP;
-                    h_task_queue->tasks[task_idx++] = t;
-                    
-                    t.type = GEMM_DOWN;
-                    h_task_queue->tasks[task_idx++] = t;
-                }
-                cumulative += count;
-            }
-        }
-        
-        h_task_queue->tail = task_idx;
-        
-        if (rank == 0) {
-            printf("  Generated %d GEMM tasks (%d tokens × 3 ops)\n", 
-                   task_idx, total_recv_phi);
-        }
-        
-        GEMMTaskQueue* d_task_queue;
-        CUDA_CHECK(cudaMalloc(&d_task_queue, sizeof(GEMMTaskQueue)));
-        CUDA_CHECK(cudaMemcpy(d_task_queue, h_task_queue, sizeof(GEMMTaskQueue), cudaMemcpyHostToDevice));
-        free(h_task_queue);
-        
-        // Now safe to free these
-        free(h_expert_offsets);
-        free(h_incoming_per_source_expert);
         
         // Validate received data
         if (rank == 0 && total_recv_phi > 0) {
@@ -2456,54 +2343,63 @@ public:
         CUDA_CHECK(cudaMemcpy(d_w2_ptrs, h_w2_ptrs, experts_per_rank * sizeof(float*), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_w3_ptrs, h_w3_ptrs, experts_per_rank * sizeof(float*), cudaMemcpyHostToDevice));
 
-        // STEP 4A: Launch persistent kernel (hybrid approach)
-        // Tasks pre-generated, scheduler + processors execute them
+        // STEP 4: Launch persistent kernel (work-stealing approach)
+        // Each block atomically claims tokens and processes full MLP in shared memory.
+        // No scheduler needed - the atomic counter IS the scheduler.
         
-        if (rank == 0) {
-            printf("\n✓ Launching PERSISTENT KERNEL (hybrid: scheduler + processors)\n");
-            printf("  Tasks: %d pre-generated\n", task_idx);
-            printf("  Block 0: Scheduler (1 warp)\n");
-            printf("  Blocks 1-32: Processors (GEMM execution)\n");
-            printf("  Next step: Add subscriber actor for full async polling\n");
+        // recv_buffer stores global expert IDs. We need to remap them to local indices
+        // for the weight pointer arrays. We do this by rewriting expert_id in the buffer
+        // to local expert index (expert_id % experts_per_rank) = expert_id - local_start.
+        // Since experts on this rank are [local_start, local_start + experts_per_rank),
+        // expert_id field in recv_buffer must be converted before the persistent kernel.
+        
+        // Remap expert IDs from global to local in recv_buffer
+        // (Field at offset 1 of each item)
+        {
+            int local_start_id = rank * experts_per_rank;
+            float* h_temp = (float*)malloc(total_recv * item_size * sizeof(float));
+            CUDA_CHECK(cudaMemcpy(h_temp, d_recv_buffer, 
+                                  total_recv * item_size * sizeof(float), 
+                                  cudaMemcpyDeviceToHost));
+            for (int i = 0; i < total_recv; i++) {
+                int global_eid = (int)h_temp[i * item_size + 1];
+                h_temp[i * item_size + 1] = (float)(global_eid - local_start_id);
+            }
+            CUDA_CHECK(cudaMemcpy(d_recv_buffer, h_temp, 
+                                  total_recv * item_size * sizeof(float), 
+                                  cudaMemcpyHostToDevice));
+            free(h_temp);
         }
         
-        // Allocate task queues
-        ReadyQueue* d_ready_queue;
-        CUDA_CHECK(cudaMalloc(&d_ready_queue, sizeof(ReadyQueue)));
-        CUDA_CHECK(cudaMemset(d_ready_queue, 0, sizeof(ReadyQueue)));
+        if (rank == 0) {
+            printf("\n✓ Launching PERSISTENT KERNEL (work-stealing)\n");
+            printf("  Tokens: %d\n", total_recv);
+            printf("  Blocks: %d (each claims tokens atomically)\n", 32);
+        }
         
-        // d_task_queue already allocated and populated above - don't memset it!
-        
-        // Allocate coordination variables
-        volatile int* d_doorbell;
-        volatile int* d_sub_done;
-        CUDA_CHECK(cudaMalloc((void**)&d_doorbell, sizeof(int)));
-        CUDA_CHECK(cudaMalloc((void**)&d_sub_done, sizeof(int)));
-        CUDA_CHECK(cudaMemset((void*)d_doorbell, 0, sizeof(int)));
-        CUDA_CHECK(cudaMemset((void*)d_sub_done, 0, sizeof(int)));
+        // Allocate work counter (atomic, init to 0)
+        volatile int* d_work_counter;
+        CUDA_CHECK(cudaMalloc((void**)&d_work_counter, sizeof(int)));
+        CUDA_CHECK(cudaMemset((void*)d_work_counter, 0, sizeof(int)));
         
         // Result buffer
         float* d_result_buffer;
         CUDA_CHECK(cudaMalloc(&d_result_buffer, total_recv * result_size * sizeof(float)));
         CUDA_CHECK(cudaMemset(d_result_buffer, 0, total_recv * result_size * sizeof(float)));
         
-        // Launch persistent kernel (scheduler + processors only)
+        // Launch persistent kernel
         int num_processors = 32;
-        int total_blocks = 1 + num_processors;
         int threads_per_block = 256;
         size_t shared_mem = (dim + 4 * inter_dim) * sizeof(float);
         
-        flashdmoe_persistent_kernel<<<total_blocks, threads_per_block, shared_mem>>>(
-            d_recv_buffer,  // Merged remote+local tokens
-            d_task_queue,
-            d_ready_queue,
+        flashdmoe_persistent_kernel<<<num_processors, threads_per_block, shared_mem>>>(
+            d_recv_buffer,
+            total_recv,
             d_w1_ptrs,
             d_w2_ptrs,
             d_w3_ptrs,
             d_result_buffer,
-            d_doorbell,
-            d_sub_done,  // all_done flag
-            rank,
+            d_work_counter,
             dim,
             inter_dim,
             item_size,
@@ -2513,10 +2409,24 @@ public:
         CUDA_CHECK(cudaEventRecord(ev_compute_end, stream));
         CUDA_CHECK(cudaDeviceSynchronize());
         
-        CUDA_CHECK(cudaFree(d_task_queue));
-        CUDA_CHECK(cudaFree(d_ready_queue));
-        CUDA_CHECK(cudaFree((void*)d_doorbell));
-        CUDA_CHECK(cudaFree((void*)d_sub_done));
+        // Restore global expert IDs in recv_buffer for return communication
+        {
+            int local_start_id = rank * experts_per_rank;
+            float* h_temp = (float*)malloc(total_recv * item_size * sizeof(float));
+            CUDA_CHECK(cudaMemcpy(h_temp, d_recv_buffer, 
+                                  total_recv * item_size * sizeof(float), 
+                                  cudaMemcpyDeviceToHost));
+            for (int i = 0; i < total_recv; i++) {
+                int local_eid = (int)h_temp[i * item_size + 1];
+                h_temp[i * item_size + 1] = (float)(local_eid + local_start_id);
+            }
+            CUDA_CHECK(cudaMemcpy(d_recv_buffer, h_temp, 
+                                  total_recv * item_size * sizeof(float), 
+                                  cudaMemcpyHostToDevice));
+            free(h_temp);
+        }
+        
+        CUDA_CHECK(cudaFree((void*)d_work_counter));
         cudaFree(d_expert_offsets);
         cudaFree(d_incoming_per_source_expert);
         cudaFree(d_w1_ptrs);
@@ -2527,10 +2437,6 @@ public:
         free(h_w3_ptrs);
         
         if (rank == 0) printf("✓ Expert processing complete (persistent kernel)\n");
-        
-        // Cleanup persistent kernel resources
-        cudaFree(d_expert_offsets);
-        cudaFree(d_incoming_per_source_expert);
         
         // Step 8: Reorganize results by token ownership
         int* d_return_dest_ranks;
@@ -2905,13 +2811,6 @@ public:
         free(h_all_return_counts);
         cudaFree(d_return_dest_counts_device);
         nvshmem_free(d_all_return_counts);
-        cudaFree(d_return_dest_ranks);
-        cudaFree(d_return_dest_counts);
-        cudaFree(d_return_dest_offsets);
-        cudaFree(d_write_positions);
-        cudaFree(d_reorganized_result_buffer);
-        cudaFree(d_expected_recv_counts);
-        cudaFree(d_expected_recv_offsets);
         cudaFree(d_local_input);
         cudaFree(d_local_output);
         cudaFree(d_router_weights);

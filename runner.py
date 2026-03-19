@@ -72,6 +72,32 @@ def run_2(code_path: str):
 def run_4(code_path: str):
     _run_nvshmem(code_path, 4)
 
+@app.function(gpu="A100-40GB:1", image=image, timeout=600)
+def run_benchmark(config: str = "all"):
+    """Run PyTorch reference benchmark on A100 GPU."""
+    import subprocess
+    import os
+    import sys
+
+    os.chdir("/workspace/src/reference")
+
+    # The hpcx libucc.so.1 needs libucs symbols that only exist in the
+    # matching hpcx UCX build. PyTorch links libucc.so.1 at load time.
+    # Fix: ensure hpcx ucx/lib is BEFORE any other UCX in LD_LIBRARY_PATH
+    # so the symbol versions match.
+    env = dict(os.environ)
+    hpcx_ucx = "/opt/hpcx/ucx/lib"
+    hpcx_ucc = "/opt/hpcx/ucc/lib"
+    ld_path = env.get("LD_LIBRARY_PATH", "")
+    # Remove all hpcx entries first, then prepend them in correct order
+    parts = [p for p in ld_path.split(":") if p and "hpcx" not in p]
+    env["LD_LIBRARY_PATH"] = ":".join([hpcx_ucx, hpcx_ucc] + parts)
+
+    cmd = ["python3", "benchmark.py", "--gpu", "--config", config]
+    print(f"Running: {' '.join(cmd)}")
+    print(f"LD_LIBRARY_PATH starts with: {env['LD_LIBRARY_PATH'][:120]}...")
+    subprocess.run(cmd, check=True, env=env)
+
 def _run_nvshmem(code_path: str, ndevices: int):
     import os
     import subprocess
@@ -129,6 +155,7 @@ def _run_nvshmem(code_path: str, ndevices: int):
             "-lcudart",
             "-lcuda",
             "-lnvidia-ml",
+            "-lcublas",
         ]
 
         print("Compile command:")

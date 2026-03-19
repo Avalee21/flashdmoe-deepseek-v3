@@ -3,41 +3,79 @@
 Distributed Mixture-of-Experts implementation using NVSHMEM for GPU-resident, non-blocking communication.
 
 ## Quick Start
+
 ```bash
 # 1. Generate test data
 python3 src/reference/generate_all_tests.py
 
-# 2. Edit test directory in src/cuda_impl/flashdmoe_deepseek.cu
-const char* test_dir = "tests/moe_large";  // Change this line
-
-# 3. Run tests
+# 2. Run CUDA implementation (default: v4)
 ./run.sh <num_gpus>
+./run.sh 2                                           # v4 on 2 GPUs
+./run.sh 2 src/cuda_impl/flashdmoe_rewrite.cu        # rewrite on 2 GPUs
 
-# Examples:
-./run.sh 2 
-./run.sh 4 
+# 3. Benchmark PyTorch reference (single-GPU baseline)
+cd src/reference && python3 benchmark.py --gpu        # GPU
+cd src/reference && python3 benchmark.py              # CPU
 ```
 
 ## Performance Results
 
-Tested on Modal A100-40GB GPUs with `moe_large` configuration.
+Tested on Modal A100-40GB GPUs with `moe_large` configuration (32,768 tokens, 64 experts, top-6).
 
-### 32,768 Tokens (64 experts, 6 experts/token)
+### FlashDMoE CUDA vs PyTorch Reference
 
-| GPUs | Tokens/GPU | Time (ms) | Throughput (tok/s) |
-|------|------------|-----------|-------------------|
-| 2    | 16,384     | 3,750     | 8,736          |
+| Implementation                        | Device  | Time (ms)          | Throughput (tok/s) | Speedup  |
+| ------------------------------------- | ------- | ------------------ | ------------------ | -------- |
+| PyTorch Reference (naive loop)        | 1× A100 | _run benchmark.py_ | _baseline_         | 1.0×     |
+| FlashDMoE v4 (symmetric tensor)       | 2× A100 | 3,750              | 8,736              | _vs ref_ |
+| FlashDMoE rewrite (persistent kernel) | 2× A100 | _run_              | _run_              | _vs ref_ |
+
+> **To fill in reference numbers:** `cd src/reference && python3 benchmark.py --config large --gpu`
+
+### CUDA Version Comparison (2× A100, 32K tokens)
+
+| Version                  | Architecture                     | Communication                    | Expert Compute                           | Status        |
+| ------------------------ | -------------------------------- | -------------------------------- | ---------------------------------------- | ------------- |
+| v1 (baseline)            | Separate kernels                 | CPU-side packing + NVSHMEM put   | Per-expert kernel launches               | ✓ Correct     |
+| v2 (fused)               | Device helpers, fused router     | CPU-side packing                 | Single kernel, 1 block/expert            | ✓ Correct     |
+| v3 (symmetric)           | Symmetric tensor Tφ              | GPU-side dispatch + flag polling | 1 block/expert                           | ✓ Correct     |
+| **v4 (current)**         | Symmetric tensor Tφ + scratchpad | GPU dispatch + Tφ-aware polling  | Fused kernel, per-expert scratchpad      | **✓ Correct** |
+| **rewrite (persistent)** | Work-stealing persistent kernel  | Same as v4                       | 32 processor blocks, atomic work counter | **✓ Fixed**   |
+
+## Architecture
+
+### FlashDMoE Paper Implementation
+
+Based on [FlashDMoE (2024)](https://arxiv.org/abs/2501.02221) - GPU-resident distributed MoE with non-blocking communication.
+
+**Key components:**
+
+1. **Symmetric Tensor Tφ** (`[P][R][B][E][C][H]`): NVSHMEM-allocated memory layout enabling direct GPU-to-GPU writes without CPU involvement. Each GPU writes to its own buffer slice to prevent collisions.
+
+2. **Routing Table Tφ**: Maps `(dest_rank, local_expert, slot) → (global_token_id, weight)`. Built via atomic slot allocation on GPU.
+
+3. **Three-phase communication:**
+   - **Dispatch**: GPU kernel writes tokens + metadata to remote symmetric memory via `nvshmem_float_p`, sets per-slot flags
+   - **Poll**: Receiver GPU polls flags (`atomicAdd` on `volatile int*`), copies data on arrival
+   - **Return**: Weighted expert outputs sent back via same symmetric path
+
+4. **Expert processing (v4)**: Single fused kernel with 1 block per expert. Per-expert scratchpad with aligned workspace for `[token_indices][count][input][output][gate][up][hidden]`. K-dimension 4× unrolled register tiling for matmul.
+
+5. **Expert processing (rewrite)**: Work-stealing persistent kernel. 32 processor blocks atomically claim tokens via shared counter. Each block runs full MLP (GATE→UP→SwiGLU→DOWN) in shared memory per token.
+
+6. **DeepSeek-V3 routing**: Sigmoid → group scoring (top-2 per group) → top-K group selection → top-K expert selection within groups → weight normalization.
 
 ## Test Configurations
 
-| Test | Tokens | Experts | Dim | Intermediate | Top-K | Purpose |
-|------|--------|---------|-----|--------------|-------|---------|
-| `moe_small` | 8 | 16 | 128 | 256 | 2 | Quick validation |
-| `moe_medium` | 4,096 | 64 | 256 | 512 | 6 | Debugging scale |
-| `moe_large` | 32,768 | 64 | 256 | 512 | 6 | Realistic scale |
-| `moe_xlarge` | 524,288 | 64 | 256 | 512 | 6 | Performance benchmark |
+| Test         | Tokens  | Experts | Dim | Intermediate | Top-K | Purpose               |
+| ------------ | ------- | ------- | --- | ------------ | ----- | --------------------- |
+| `moe_small`  | 8       | 16      | 128 | 256          | 2     | Quick validation      |
+| `moe_medium` | 4,096   | 64      | 256 | 512          | 6     | Debugging scale       |
+| `moe_large`  | 32,768  | 64      | 256 | 512          | 6     | Realistic scale       |
+| `moe_xlarge` | 524,288 | 64      | 256 | 512          | 6     | Performance benchmark |
 
 **To switch tests:** Edit the `test_dir` variable in `src/cuda_impl/flashdmoe_deepseek.cu`:
+
 ```cpp
 const char* test_dir = "tests/moe_large";   // For performance tests
 ```
@@ -45,23 +83,27 @@ const char* test_dir = "tests/moe_large";   // For performance tests
 ### Config Format
 
 Each test has `config.txt`:
+
 ```
 <num_tokens> <dim> <inter_dim> <n_experts> <top_k>
 <n_group> <topk_group>
 ```
 
 Example (`tests/moe_large/config.txt`):
+
 ```
 32768 256 512 64 6
 8 4
 ```
 
 Then run:
+
 ```bash
 python3 src/reference/generate_all_tests.py
 ```
 
 ## Sample Output
+
 ```
 DeepSeek MoE with NVSHMEM Test
 ===============================
