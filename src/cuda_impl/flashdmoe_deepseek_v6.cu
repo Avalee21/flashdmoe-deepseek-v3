@@ -18,6 +18,7 @@
 
 #include "nvshmem_setup.cuh"
 #include <cublas_v2.h>
+#include <curand.h>
 #include <unistd.h>
 
 #define CUBLAS_CHECK(call) do { \
@@ -87,6 +88,31 @@ __device__ __host__ inline int old_flag_offset(
 ) {
     return (((p * R + r) * B + b) * capacity + slot);
 }
+
+// ============================================================================
+// Pre-allocated Workspace for repeated forward() calls
+// ============================================================================
+
+struct MoEWorkspace {
+    // Dispatch SymTensor (nvshmem_malloc'd)
+    SymTensor h_sym;
+    SymTensor* d_sym;
+    size_t sym_flag_count;
+    
+    // fcollect scratch (nvshmem_malloc'd)
+    int* phi_counts_sym;
+    int* all_phi_counts;
+    int* dest_counts_sym;
+    int* all_ret_counts;
+    float* local_output_sym;
+};
+
+static __global__ void reset_flags_kernel(volatile int* flags, int count) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < count) flags[idx] = 0;
+}
+
+// create/reset/free implementations below init_memory_kernel
 
 // ============================================================================
 // Routing Table Tφ
@@ -233,22 +259,23 @@ __global__ void deepseek_topk_kernel(
 // ============================================================================
 
 // GPU-side dispatch: write tokens to remote symmetric memory via NVSHMEM
+// One block per (dest_rank, expert) pair, threads cooperate on tokens
 __global__ void dispatch_kernel(
     RoutingTable* phi,
     float* input_activations,
     SymTensor* sym,
     int num_tokens, int experts_per_rank, int rank, int hidden_dim, int token_offset
 ) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int pair_idx = blockIdx.x;
     int total_pairs = phi->P * phi->E;
-    if (idx >= total_pairs) return;
+    if (pair_idx >= total_pairs) return;
     
-    int dest_rank = idx / phi->E;
-    int local_expert = idx % phi->E;
-    int token_count = phi->counts[idx];
+    int dest_rank = pair_idx / phi->E;
+    int local_expert = pair_idx % phi->E;
+    int token_count = phi->counts[pair_idx];
     
-    for (int slot = 0; slot < token_count; slot++) {
-        int phi_idx = idx * phi->max_tokens + slot;
+    for (int slot = threadIdx.x; slot < token_count; slot += blockDim.x) {
+        int phi_idx = pair_idx * phi->max_tokens + slot;
         int global_token_id = phi->slots[phi_idx];
         float weight = phi->weights[phi_idx];
         int local_token_idx = global_token_id - token_offset;
@@ -507,6 +534,66 @@ __global__ void init_memory_kernel(float* data, int* flags, int data_size, int f
 }
 
 // ============================================================================
+// MoEWorkspace implementation (needs init_memory_kernel)
+// ============================================================================
+
+MoEWorkspace* create_moe_workspace(
+    int world_size, int experts_per_rank, int expert_capacity,
+    int item_size, int tokens_per_gpu, int dim
+) {
+    MoEWorkspace* ws = (MoEWorkspace*)malloc(sizeof(MoEWorkspace));
+    
+    ws->h_sym.P = world_size;
+    ws->h_sym.R = 2;
+    ws->h_sym.B = world_size;
+    ws->h_sym.E = experts_per_rank;
+    ws->h_sym.C = expert_capacity;
+    ws->h_sym.H = item_size;
+    
+    size_t sym_data_size = (size_t)world_size * 2 * world_size * experts_per_rank * expert_capacity * item_size;
+    ws->sym_flag_count = (size_t)world_size * 2 * world_size * experts_per_rank * expert_capacity;
+    
+    ws->h_sym.data = (float*)nvshmem_malloc(sym_data_size * sizeof(float));
+    ws->h_sym.flags = (int*)nvshmem_malloc(ws->sym_flag_count * sizeof(int));
+    
+    int init_max = (int)max(sym_data_size, ws->sym_flag_count);
+    init_memory_kernel<<<(init_max+255)/256, 256>>>(
+        ws->h_sym.data, (int*)ws->h_sym.flags, (int)sym_data_size, (int)ws->sym_flag_count);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    
+    CUDA_CHECK(cudaMalloc(&ws->d_sym, sizeof(SymTensor)));
+    CUDA_CHECK(cudaMemcpy(ws->d_sym, &ws->h_sym, sizeof(SymTensor), cudaMemcpyHostToDevice));
+    
+    int phi_count_nelems = world_size * experts_per_rank;
+    ws->phi_counts_sym = (int*)nvshmem_malloc(phi_count_nelems * sizeof(int));
+    ws->all_phi_counts = (int*)nvshmem_malloc(world_size * phi_count_nelems * sizeof(int));
+    ws->dest_counts_sym = (int*)nvshmem_malloc(world_size * sizeof(int));
+    ws->all_ret_counts = (int*)nvshmem_malloc(world_size * world_size * sizeof(int));
+    ws->local_output_sym = (float*)nvshmem_malloc((size_t)tokens_per_gpu * dim * sizeof(float));
+    
+    return ws;
+}
+
+void reset_moe_workspace(MoEWorkspace* ws) {
+    int fc = (int)ws->sym_flag_count;
+    reset_flags_kernel<<<(fc+255)/256, 256>>>(ws->h_sym.flags, fc);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    nvshmem_barrier_all();
+}
+
+void free_moe_workspace(MoEWorkspace* ws) {
+    nvshmem_free(ws->h_sym.data);
+    nvshmem_free((void*)ws->h_sym.flags);
+    cudaFree(ws->d_sym);
+    nvshmem_free(ws->phi_counts_sym);
+    nvshmem_free(ws->all_phi_counts);
+    nvshmem_free(ws->dest_counts_sym);
+    nvshmem_free(ws->all_ret_counts);
+    nvshmem_free(ws->local_output_sym);
+    free(ws);
+}
+
+// ============================================================================
 // DeepseekV3MLP — cuBLAS Expert
 // ============================================================================
 
@@ -514,9 +601,12 @@ class DeepseekV3MLP {
 public:
     int dim, inter_dim;
     float *d_w1, *d_w2, *d_w3; // gate, down, up projections
+    float *d_gate, *d_up, *d_hidden; // pre-allocated workspace
+    int ws_batch; // current workspace batch capacity
     cublasHandle_t cublas_handle;
     
-    DeepseekV3MLP(int dim, int inter_dim) : dim(dim), inter_dim(inter_dim) {
+    DeepseekV3MLP(int dim, int inter_dim) : dim(dim), inter_dim(inter_dim),
+        d_gate(nullptr), d_up(nullptr), d_hidden(nullptr), ws_batch(0) {
         CUDA_CHECK(cudaMalloc(&d_w1, inter_dim * dim * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_w2, dim * inter_dim * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_w3, inter_dim * dim * sizeof(float)));
@@ -524,9 +614,24 @@ public:
     
     ~DeepseekV3MLP() {
         cudaFree(d_w1); cudaFree(d_w2); cudaFree(d_w3);
+        if (d_gate) cudaFree(d_gate);
+        if (d_up) cudaFree(d_up);
+        if (d_hidden) cudaFree(d_hidden);
     }
     
     void set_cublas(cublasHandle_t h) { cublas_handle = h; }
+    
+    void ensure_workspace(int batch_size) {
+        if (batch_size > ws_batch) {
+            if (d_gate) cudaFree(d_gate);
+            if (d_up) cudaFree(d_up);
+            if (d_hidden) cudaFree(d_hidden);
+            CUDA_CHECK(cudaMalloc(&d_gate, batch_size * inter_dim * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_up, batch_size * inter_dim * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_hidden, batch_size * inter_dim * sizeof(float)));
+            ws_batch = batch_size;
+        }
+    }
     
     void load_weights(float* h_w1, float* h_w2, float* h_w3) {
         CUDA_CHECK(cudaMemcpy(d_w1, h_w1, inter_dim * dim * sizeof(float), cudaMemcpyHostToDevice));
@@ -535,10 +640,7 @@ public:
     }
     
     void forward(float* d_input, float* d_output, int batch_size) {
-        float *d_gate, *d_up, *d_hidden;
-        CUDA_CHECK(cudaMalloc(&d_gate, batch_size * inter_dim * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_up, batch_size * inter_dim * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_hidden, batch_size * inter_dim * sizeof(float)));
+        ensure_workspace(batch_size);
         
         cublas_matmul(cublas_handle, d_input, d_w1, d_gate, batch_size, inter_dim, dim);
         cublas_matmul(cublas_handle, d_input, d_w3, d_up, batch_size, inter_dim, dim);
@@ -547,8 +649,6 @@ public:
         swiglu_kernel<<<(n+255)/256, 256>>>(d_gate, d_up, d_hidden, n);
         
         cublas_matmul(cublas_handle, d_hidden, d_w2, d_output, batch_size, dim, inter_dim);
-        
-        cudaFree(d_gate); cudaFree(d_up); cudaFree(d_hidden);
     }
 };
 
@@ -560,14 +660,20 @@ class DeepseekTopKRouter {
 public:
     int dim, n_experts, top_k, n_group, topk_group;
     float* d_weight;
+    float* d_scores;
+    int scores_capacity;
     cublasHandle_t cublas_handle;
     
     DeepseekTopKRouter(int dim, int n_experts, int top_k, int n_group, int topk_group)
-        : dim(dim), n_experts(n_experts), top_k(top_k), n_group(n_group), topk_group(topk_group) {
+        : dim(dim), n_experts(n_experts), top_k(top_k), n_group(n_group), topk_group(topk_group),
+          d_scores(nullptr), scores_capacity(0) {
         CUDA_CHECK(cudaMalloc(&d_weight, n_experts * dim * sizeof(float)));
     }
     
-    ~DeepseekTopKRouter() { cudaFree(d_weight); }
+    ~DeepseekTopKRouter() {
+        cudaFree(d_weight);
+        if (d_scores) cudaFree(d_scores);
+    }
     
     void set_cublas(cublasHandle_t h) { cublas_handle = h; }
     
@@ -576,8 +682,12 @@ public:
     }
     
     void forward(float* d_input, float* d_weights_out, int* d_indices_out, int num_tokens) {
-        float* d_scores;
-        CUDA_CHECK(cudaMalloc(&d_scores, num_tokens * n_experts * sizeof(float)));
+        int needed = num_tokens * n_experts;
+        if (needed > scores_capacity) {
+            if (d_scores) cudaFree(d_scores);
+            CUDA_CHECK(cudaMalloc(&d_scores, needed * sizeof(float)));
+            scores_capacity = needed;
+        }
         
         cublas_matmul(cublas_handle, d_input, d_weight, d_scores, num_tokens, n_experts, dim);
         
@@ -592,8 +702,6 @@ public:
             d_scores, d_weights_out, d_indices_out,
             num_tokens, n_experts, top_k, n_group, topk_group
         );
-        
-        cudaFree(d_scores);
     }
 };
 
@@ -646,6 +754,7 @@ public:
           rank(rank), world_size(world_size), n_group(n_group), topk_group(topk_group) {
         
         CUBLAS_CHECK(cublasCreate(&cublas_handle));
+        CUBLAS_CHECK(cublasSetMathMode(cublas_handle, CUBLAS_TF32_TENSOR_OP_MATH));
         
         gate = new DeepseekTopKRouter(dim, n_experts, top_k, n_group, topk_group);
         gate->set_cublas(cublas_handle);
@@ -668,7 +777,8 @@ public:
     void forward(float* d_input, float* d_output, int num_tokens,
                  SymmetricTensor* d_sym_tensor,
                  cudaStream_t stream = 0,
-                 const char* test_dir = NULL) {
+                 const char* test_dir = NULL,
+                 MoEWorkspace* ws = NULL) {
         
         // Timing events 
         cudaEvent_t ev_start, ev_router, ev_dispatch, ev_recv, ev_compute, ev_return, ev_accum, ev_shared, ev_end;
@@ -736,48 +846,62 @@ public:
         );
         CUDA_CHECK(cudaDeviceSynchronize());
         
-        // Allocate unified symmetric tensor
-        SymTensor* h_sym = (SymTensor*)malloc(sizeof(SymTensor));
-        h_sym->P = world_size;
-        h_sym->R = 2;
-        h_sym->B = world_size;  // B = world_size (source rank index) — paper-correct!
-        h_sym->E = experts_per_rank;
-        h_sym->C = expert_capacity;
-        h_sym->H = item_size;
-        
-        size_t sym_data_size = (size_t)world_size * 2 * world_size * experts_per_rank * expert_capacity * item_size;
-        size_t sym_flag_size = (size_t)world_size * 2 * world_size * experts_per_rank * expert_capacity;
-        
-        h_sym->data = (float*)nvshmem_malloc(sym_data_size * sizeof(float));
-        h_sym->flags = (int*)nvshmem_malloc(sym_flag_size * sizeof(int));
-        
-        if (!h_sym->data || !h_sym->flags) {
-            printf("Rank %d: nvshmem_malloc failed for unified sym tensor\n", rank);
-            nvshmem_barrier_all();
-            nvshmem_global_exit(1);
-            return;
-        }
-        
-        int init_max = (int)max(sym_data_size, sym_flag_size);
-        init_memory_kernel<<<(init_max+255)/256, 256>>>(
-            h_sym->data, (int*)h_sym->flags, (int)sym_data_size, (int)sym_flag_size
-        );
-        CUDA_CHECK(cudaDeviceSynchronize());
-        
+        // Dispatch SymTensor: use workspace if provided, else allocate
+        SymTensor* h_sym;
         SymTensor* d_sym;
-        CUDA_CHECK(cudaMalloc(&d_sym, sizeof(SymTensor)));
-        CUDA_CHECK(cudaMemcpy(d_sym, h_sym, sizeof(SymTensor), cudaMemcpyHostToDevice));
+        bool sym_from_ws = (ws != NULL);
         
-        nvshmem_barrier_all();  // Ensure all GPUs have initialized symmetric memory
+        if (ws) {
+            h_sym = &ws->h_sym;
+            d_sym = ws->d_sym;
+            // Just reset flags (data will be overwritten by dispatch)
+            int fc = (int)ws->sym_flag_count;
+            reset_flags_kernel<<<(fc+255)/256, 256>>>(ws->h_sym.flags, fc);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            nvshmem_barrier_all();
+        } else {
+            h_sym = (SymTensor*)malloc(sizeof(SymTensor));
+            h_sym->P = world_size;
+            h_sym->R = 2;
+            h_sym->B = world_size;
+            h_sym->E = experts_per_rank;
+            h_sym->C = expert_capacity;
+            h_sym->H = item_size;
+            
+            size_t sym_data_size = (size_t)world_size * 2 * world_size * experts_per_rank * expert_capacity * item_size;
+            size_t sym_flag_size = (size_t)world_size * 2 * world_size * experts_per_rank * expert_capacity;
+            
+            h_sym->data = (float*)nvshmem_malloc(sym_data_size * sizeof(float));
+            h_sym->flags = (int*)nvshmem_malloc(sym_flag_size * sizeof(int));
+            
+            if (!h_sym->data || !h_sym->flags) {
+                printf("Rank %d: nvshmem_malloc failed for unified sym tensor\n", rank);
+                nvshmem_barrier_all();
+                nvshmem_global_exit(1);
+                return;
+            }
+            
+            int init_max = (int)max(sym_data_size, sym_flag_size);
+            init_memory_kernel<<<(init_max+255)/256, 256>>>(
+                h_sym->data, (int*)h_sym->flags, (int)sym_data_size, (int)sym_flag_size
+            );
+            CUDA_CHECK(cudaDeviceSynchronize());
+            
+            CUDA_CHECK(cudaMalloc(&d_sym, sizeof(SymTensor)));
+            CUDA_CHECK(cudaMemcpy(d_sym, h_sym, sizeof(SymTensor), cudaMemcpyHostToDevice));
+            
+            nvshmem_barrier_all();
+        }
         
         // Get Tφ counts to host for per-expert receive
         int* h_phi_counts = (int*)malloc(world_size * experts_per_rank * sizeof(int));
         CUDA_CHECK(cudaMemcpy(h_phi_counts, h_phi->counts,
                               world_size * experts_per_rank * sizeof(int), cudaMemcpyDeviceToHost));
         
-        // Dispatch tokens
+        // Dispatch tokens — one block per (dest,expert) pair for parallelism
+        if (rank == 0) printf("  [phase 2] Dispatching tokens...\n");
         int total_pairs = world_size * experts_per_rank;
-        dispatch_kernel<<<(total_pairs+255)/256, 256>>>(
+        dispatch_kernel<<<total_pairs, 256>>>(
             d_phi, d_local_input, d_sym,
             local_num_tokens, experts_per_rank, rank, dim, token_offset
         );
@@ -787,11 +911,19 @@ public:
         // ==================== PHASE 3: Exchange Tφ counts ====================
         // Each GPU needs to know how many tokens each OTHER GPU is sending to it.
         // Use fcollect on Tφ counts (each GPU's [P*E] count array → all-gather)
+        if (rank == 0) printf("  [phase 3] Exchanging Tφ counts...\n");
         
-        int* d_all_phi_counts = (int*)nvshmem_malloc(world_size * world_size * experts_per_rank * sizeof(int));
-        nvshmem_int_fcollect(NVSHMEM_TEAM_WORLD, d_all_phi_counts, h_phi->counts,
-                            world_size * experts_per_rank);
+        // fcollect requires BOTH src and dst in symmetric memory
+        int phi_count_nelems = world_size * experts_per_rank;
+        int* d_phi_counts_sym = ws ? ws->phi_counts_sym : (int*)nvshmem_malloc(phi_count_nelems * sizeof(int));
+        CUDA_CHECK(cudaMemcpy(d_phi_counts_sym, h_phi->counts,
+                              phi_count_nelems * sizeof(int), cudaMemcpyDeviceToDevice));
+        
+        int* d_all_phi_counts = ws ? ws->all_phi_counts : (int*)nvshmem_malloc(world_size * phi_count_nelems * sizeof(int));
+        nvshmem_int_fcollect(NVSHMEM_TEAM_WORLD, d_all_phi_counts, d_phi_counts_sym,
+                            phi_count_nelems);
         CUDA_CHECK(cudaDeviceSynchronize());
+        if (!ws) nvshmem_free(d_phi_counts_sym);
         
         int* h_all_phi = (int*)malloc(world_size * world_size * experts_per_rank * sizeof(int));
         CUDA_CHECK(cudaMemcpy(h_all_phi, d_all_phi_counts,
@@ -811,7 +943,7 @@ public:
             }
         }
         
-        nvshmem_free(d_all_phi_counts);
+        if (!ws) nvshmem_free(d_all_phi_counts);
         free(h_all_phi);
         
         // ==================== PHASE 4: Receive + Compute (batched) ====================
@@ -861,6 +993,7 @@ public:
         // Batch receive ALL experts' tokens in one kernel launch
         // Grid: one block per (expert, source_rank) pair
         int num_pairs = experts_per_rank * world_size;
+        if (rank == 0) printf("  [phase 4] Receiving %d tokens (%d pairs)...\n", total_recv, num_pairs);
         if (total_recv > 0) {
             recv_all_experts_kernel<<<num_pairs, 256>>>(
                 d_all_recv, d_sym, d_incoming, d_expert_offsets,
@@ -920,7 +1053,7 @@ public:
         cudaFree(d_incoming);
         free(h_expert_offsets);
         
-        if (rank == 0) printf("✓ Expert processing complete (%d tokens)\n", total_recv);
+        if (rank == 0) printf("  [phase 4] Expert processing complete (%d tokens)\n", total_recv);
         
         // ==================== PHASE 5: Return Communication ====================
         
@@ -963,14 +1096,15 @@ public:
         );
         CUDA_CHECK(cudaDeviceSynchronize());
         
-        // Exchange return counts
-        int* d_dest_counts_dev;
-        CUDA_CHECK(cudaMalloc(&d_dest_counts_dev, world_size * sizeof(int)));
-        CUDA_CHECK(cudaMemcpy(d_dest_counts_dev, h_dest_counts, world_size * sizeof(int), cudaMemcpyHostToDevice));
+        // Exchange return counts — fcollect needs symmetric src+dst
+        if (rank == 0) printf("  [phase 5] Exchanging return counts...\n");
+        int* d_dest_counts_sym = ws ? ws->dest_counts_sym : (int*)nvshmem_malloc(world_size * sizeof(int));
+        CUDA_CHECK(cudaMemcpy(d_dest_counts_sym, h_dest_counts, world_size * sizeof(int), cudaMemcpyHostToDevice));
         
-        int* d_all_ret_counts = (int*)nvshmem_malloc(world_size * world_size * sizeof(int));
-        nvshmem_int_fcollect(NVSHMEM_TEAM_WORLD, d_all_ret_counts, d_dest_counts_dev, world_size);
+        int* d_all_ret_counts = ws ? ws->all_ret_counts : (int*)nvshmem_malloc(world_size * world_size * sizeof(int));
+        nvshmem_int_fcollect(NVSHMEM_TEAM_WORLD, d_all_ret_counts, d_dest_counts_sym, world_size);
         CUDA_CHECK(cudaDeviceSynchronize());
+        if (!ws) nvshmem_free(d_dest_counts_sym);
         
         int* h_all_ret = (int*)malloc(world_size * world_size * sizeof(int));
         CUDA_CHECK(cudaMemcpy(h_all_ret, d_all_ret_counts, world_size * world_size * sizeof(int), cudaMemcpyDeviceToHost));
@@ -998,6 +1132,7 @@ public:
         CUDA_CHECK(cudaMemcpy(d_exp_recv_offsets, h_exp_recv_offsets, world_size * sizeof(int), cudaMemcpyHostToDevice));
         
         // GPU-side send
+        if (rank == 0) printf("  [phase 5] Sending %d results, expecting %d...\n", total_recv, total_expected);
         if (total_recv > 0) {
             send_return_kernel<<<(total_recv+255)/256, 256>>>(
                 d_reorg_buffer, d_dest_offsets, d_dest_counts,
@@ -1040,7 +1175,7 @@ public:
         CUDA_CHECK(cudaDeviceSynchronize());
         CUDA_CHECK(cudaEventRecord(ev_return, stream));
         
-        if (rank == 0) printf("✓ Return communication + shared expert complete\n");
+        if (rank == 0) printf("  [phase 5] Return communication + shared expert complete\n");
         
         // ==================== PHASE 6: Accumulate ====================
         CUDA_CHECK(cudaMemset(d_local_output, 0, local_num_tokens * dim * sizeof(float)));
@@ -1062,11 +1197,17 @@ public:
         if (rank == 0) printf("✓ Shared expert added\n");
         
         // ==================== PHASE 8: AllGather ====================
-        nvshmem_float_fcollect(NVSHMEM_TEAM_WORLD, d_output, d_local_output, local_num_tokens * dim);
+        if (rank == 0) printf("  [phase 8] AllGather...\n");
+        // fcollect needs symmetric src — copy local output into symmetric buffer
+        float* d_local_output_sym = ws ? ws->local_output_sym : (float*)nvshmem_malloc(local_num_tokens * dim * sizeof(float));
+        CUDA_CHECK(cudaMemcpy(d_local_output_sym, d_local_output,
+                              local_num_tokens * dim * sizeof(float), cudaMemcpyDeviceToDevice));
+        nvshmem_float_fcollect(NVSHMEM_TEAM_WORLD, d_output, d_local_output_sym, local_num_tokens * dim);
         CUDA_CHECK(cudaStreamSynchronize(stream));
         CUDA_CHECK(cudaEventRecord(ev_end, stream));
         CUDA_CHECK(cudaEventSynchronize(ev_end));
         
+        if (!ws) nvshmem_free(d_local_output_sym);
         if (rank == 0) printf("✓ AllGather complete\n");
         
         // ==================== Timing ====================
@@ -1108,9 +1249,8 @@ public:
         
         cudaFree(d_dest_ranks); cudaFree(d_dest_counts);
         cudaFree(d_dest_offsets); cudaFree(d_write_pos);
-        cudaFree(d_dest_counts_dev);
         cudaFree(d_exp_recv_counts); cudaFree(d_exp_recv_offsets);
-        nvshmem_free(d_all_ret_counts);
+        if (!ws) nvshmem_free(d_all_ret_counts);
         
         cudaFree(d_result_buffer);
         cudaFree(d_reorg_buffer);
@@ -1121,10 +1261,12 @@ public:
         cudaFree(d_router_weights);
         cudaFree(d_router_indices);
         
-        nvshmem_free(h_sym->data);
-        nvshmem_free((void*)h_sym->flags);
-        cudaFree(d_sym);
-        free(h_sym);
+        if (!sym_from_ws) {
+            nvshmem_free(h_sym->data);
+            nvshmem_free((void*)h_sym->flags);
+            cudaFree(d_sym);
+            free(h_sym);
+        }
         
         cudaFree(h_phi->slots);
         cudaFree(h_phi->counts);
@@ -1325,6 +1467,140 @@ void launch_flashdmoe(cudaStream_t stream) {
     free(h_sym_tensor);
 }
 
+// ============================================================================
+// Benchmark Mode — cuRAND weights, no file I/O, no validation
+// ============================================================================
+
+void launch_flashdmoe_benchmark(cudaStream_t stream) {
+    int rank = nvshmem_my_pe();
+    int world_size = nvshmem_n_pes();
+
+    int num_tokens = atoi(getenv("BM_TOKENS") ? getenv("BM_TOKENS") : "32768");
+    int dim        = atoi(getenv("BM_DIM")    ? getenv("BM_DIM")    : "256");
+    int inter_dim  = atoi(getenv("BM_INTER")  ? getenv("BM_INTER")  : "512");
+    int n_experts  = atoi(getenv("BM_EXPERTS")? getenv("BM_EXPERTS"): "64");
+    int top_k      = atoi(getenv("BM_TOPK")   ? getenv("BM_TOPK")   : "6");
+    int n_group    = atoi(getenv("BM_NGROUP") ? getenv("BM_NGROUP") : "8");
+    int topk_group = atoi(getenv("BM_TOPKGROUP") ? getenv("BM_TOPKGROUP") : "4");
+
+    int experts_per_rank = n_experts / world_size;
+    int tokens_per_gpu = num_tokens / world_size;
+    int item_size = 3 + dim;
+    // Return path is per-destination-rank (not per-expert), so capacity must
+    // hold all results one rank can send to another: up to tokens_per_gpu * top_k
+    int ret_capacity = tokens_per_gpu * top_k + 256;
+
+    if (rank == 0) {
+        printf("FlashDMoE v6 — BENCHMARK MODE\n");
+        printf("==========================================\n");
+        printf("Config: %d tokens, dim=%d, inter=%d, %d experts, top_%d, %d GPUs\n",
+               num_tokens, dim, inter_dim, n_experts, top_k, world_size);
+    }
+
+    // Return symmetric tensor (dynamic capacity, not MAX_CAPACITY)
+    SymmetricTensor* h_sym_tensor = (SymmetricTensor*)malloc(sizeof(SymmetricTensor));
+    h_sym_tensor->P = world_size;
+    h_sym_tensor->R = 2;
+    h_sym_tensor->B = 2;
+    h_sym_tensor->capacity = ret_capacity;
+    h_sym_tensor->dim = item_size;
+
+    size_t ret_data = (size_t)world_size * 2 * 2 * ret_capacity * item_size;
+    size_t ret_flags = (size_t)world_size * 2 * 2 * ret_capacity;
+
+    h_sym_tensor->data = (float*)nvshmem_malloc(ret_data * sizeof(float));
+    h_sym_tensor->flags = (int*)nvshmem_malloc(ret_flags * sizeof(int));
+    if (!h_sym_tensor->data || !h_sym_tensor->flags) {
+        printf("Rank %d: nvshmem_malloc failed for return sym\n", rank);
+        free(h_sym_tensor); nvshmem_barrier_all(); nvshmem_global_exit(1); return;
+    }
+
+    int init_d = (int)(ret_data < (size_t)INT_MAX ? ret_data : INT_MAX);
+    int init_f = (int)(ret_flags < (size_t)INT_MAX ? ret_flags : INT_MAX);
+    init_memory_kernel<<<(max(init_d, init_f)+255)/256, 256>>>(
+        h_sym_tensor->data, (int*)h_sym_tensor->flags, init_d, init_f
+    );
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    SymmetricTensor* d_sym_tensor;
+    CUDA_CHECK(cudaMalloc(&d_sym_tensor, sizeof(SymmetricTensor)));
+    CUDA_CHECK(cudaMemcpy(d_sym_tensor, h_sym_tensor, sizeof(SymmetricTensor), cudaMemcpyHostToDevice));
+    nvshmem_barrier_all();
+
+    // Pre-allocate dispatch workspace (avoids 3.1 GB nvshmem_malloc per forward call)
+    int expert_capacity = (tokens_per_gpu * top_k) / experts_per_rank + 128;
+    MoEWorkspace* ws = create_moe_workspace(
+        world_size, experts_per_rank, expert_capacity, item_size, tokens_per_gpu, dim);
+    nvshmem_barrier_all();
+
+    // Create MoE and init weights with cuRAND
+    DeepseekV3MoE moe(dim, inter_dim, n_experts, top_k, rank, world_size, n_group, topk_group);
+
+    // Enable TF32 tensor cores (8x faster SGEMM on A100, matches PyTorch default)
+    CUBLAS_CHECK(cublasSetMathMode(moe.cublas_handle, CUBLAS_TF32_TENSOR_OP_MATH));
+
+    curandGenerator_t gen;
+    curandCreateGenerator(&gen, CURAND_RNG_PSEUDO_DEFAULT);
+
+    curandSetPseudoRandomGeneratorSeed(gen, 42);
+    curandGenerateNormal(gen, moe.gate->d_weight, n_experts * dim, 0.0f, 0.02f);
+
+    int local_start = rank * experts_per_rank;
+    for (int i = 0; i < experts_per_rank; i++) {
+        int gid = local_start + i;
+        curandSetPseudoRandomGeneratorSeed(gen, 1000 + gid * 3);
+        curandGenerateNormal(gen, moe.routed_experts->experts[i]->d_w1, inter_dim * dim, 0.0f, 0.02f);
+        curandSetPseudoRandomGeneratorSeed(gen, 1000 + gid * 3 + 1);
+        curandGenerateNormal(gen, moe.routed_experts->experts[i]->d_w2, dim * inter_dim, 0.0f, 0.02f);
+        curandSetPseudoRandomGeneratorSeed(gen, 1000 + gid * 3 + 2);
+        curandGenerateNormal(gen, moe.routed_experts->experts[i]->d_w3, inter_dim * dim, 0.0f, 0.02f);
+    }
+
+    curandSetPseudoRandomGeneratorSeed(gen, 9000);
+    curandGenerateNormal(gen, moe.shared_experts->d_w1, inter_dim * dim, 0.0f, 0.02f);
+    curandSetPseudoRandomGeneratorSeed(gen, 9001);
+    curandGenerateNormal(gen, moe.shared_experts->d_w2, dim * inter_dim, 0.0f, 0.02f);
+    curandSetPseudoRandomGeneratorSeed(gen, 9002);
+    curandGenerateNormal(gen, moe.shared_experts->d_w3, inter_dim * dim, 0.0f, 0.02f);
+
+    float *d_input;
+    CUDA_CHECK(cudaMalloc(&d_input, num_tokens * dim * sizeof(float)));
+    curandSetPseudoRandomGeneratorSeed(gen, 123);
+    curandGenerateNormal(gen, d_input, num_tokens * dim, 0.0f, 1.0f);
+    curandDestroyGenerator(gen);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    float *d_output = (float*)nvshmem_malloc(num_tokens * dim * sizeof(float));
+
+    if (rank == 0) printf("Random init done.\n\n");
+
+    // ===== Warmup run (primes cuBLAS JIT + NVSHMEM paths) =====
+    if (rank == 0) printf("Warmup run...\n");
+    moe.forward(d_input, d_output, num_tokens, d_sym_tensor, stream, NULL, ws);
+
+    // Re-init return sym tensor flags for timed run
+    init_memory_kernel<<<(max(init_d, init_f)+255)/256, 256>>>(
+        h_sym_tensor->data, (int*)h_sym_tensor->flags, init_d, init_f
+    );
+    CUDA_CHECK(cudaDeviceSynchronize());
+    reset_moe_workspace(ws);
+
+    // ===== Timed run =====
+    if (rank == 0) printf("\nTimed run...\n");
+    moe.forward(d_input, d_output, num_tokens, d_sym_tensor, stream, NULL, ws);
+
+    cudaFree(d_input);
+    nvshmem_free(d_output);
+    nvshmem_free(h_sym_tensor->data);
+    nvshmem_free((void*)h_sym_tensor->flags);
+    cudaFree(d_sym_tensor);
+    free(h_sym_tensor);
+    free_moe_workspace(ws);
+}
+
 int main(int argc, char** argv) {
+    const char* mode = getenv("BENCHMARK_MODE");
+    if (mode && strcmp(mode, "1") == 0)
+        return nvshmem_setup(argc, argv, launch_flashdmoe_benchmark);
     return nvshmem_setup(argc, argv, launch_flashdmoe);
 }

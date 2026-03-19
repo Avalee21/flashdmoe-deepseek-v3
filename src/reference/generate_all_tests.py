@@ -265,6 +265,27 @@ def generate_moe_xlarge():
     )
 
 
+def generate_moe_realistic():
+    """Realistic MoE test - 32K tokens, dim=1024, inter=2816 (cuBLAS-saturating dimensions)"""
+    print("\n5. Generating Realistic MoE test (production-like dimensions)...")
+    
+    config = DeepseekV3Config(
+        hidden_size=1024,
+        moe_intermediate_size=2816,
+        n_routed_experts=64,
+        n_shared_experts=1,
+        num_experts_per_tok=6,
+        n_group=8,
+        topk_group=4,
+    )
+    
+    return save_moe_with_intermediates(
+        'tests/moe_realistic', config,
+        batch_size=512, seq_len=64,
+        test_name="Realistic MoE (64 experts, 32K tokens, dim=1024)"
+    )
+
+
 def main():
     print("="*70)
     print("DeepSeek-V3 MoE Complete Test Suite")

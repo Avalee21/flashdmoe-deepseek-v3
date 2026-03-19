@@ -45,6 +45,12 @@ CONFIGS = {
         num_experts_per_tok=6, n_group=8, topk_group=4,
         batch_size=512, seq_len=256,
     ),
+    "realistic": dict(
+        hidden_size=1024, moe_intermediate_size=2816,
+        n_routed_experts=64, n_shared_experts=1,
+        num_experts_per_tok=6, n_group=8, topk_group=4,
+        batch_size=512, seq_len=64,
+    ),
 }
 
 

@@ -23,4 +23,11 @@ cp src/cuda_impl/nvshmem_setup.cuh bin/
 
 echo "Running $SOURCE_FILE with $NGPUS GPUs..."
 
-modal run runner.py::run_${NGPUS} --code-path /workspace/bin/main.cu
+if [ "${BENCH:-}" = "1" ]; then
+  echo "BENCHMARK MODE: dim=${DIM:-1024} inter=${INTER:-2816} tokens=${TOKENS:-32768}"
+  modal run runner.py::run_${NGPUS}_bench \
+    --code-path /workspace/bin/main.cu \
+    ${DIM:+--dim "$DIM"} ${INTER:+--inter "$INTER"} ${TOKENS:+--tokens "$TOKENS"}
+else
+  modal run runner.py::run_${NGPUS} --code-path /workspace/bin/main.cu
+fi
