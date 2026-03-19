@@ -1536,9 +1536,6 @@ void launch_flashdmoe_benchmark(cudaStream_t stream) {
     // Create MoE and init weights with cuRAND
     DeepseekV3MoE moe(dim, inter_dim, n_experts, top_k, rank, world_size, n_group, topk_group);
 
-    // Enable TF32 tensor cores (8x faster SGEMM on A100, matches PyTorch default)
-    CUBLAS_CHECK(cublasSetMathMode(moe.cublas_handle, CUBLAS_TF32_TENSOR_OP_MATH));
-
     curandGenerator_t gen;
     curandCreateGenerator(&gen, CURAND_RNG_PSEUDO_DEFAULT);
 
