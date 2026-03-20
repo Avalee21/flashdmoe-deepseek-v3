@@ -8,11 +8,11 @@ Distributed Mixture-of-Experts implementation using NVSHMEM for GPU-resident, no
 # 1. Generate test data
 python3 src/reference/generate_all_tests.py
 
-# 2. Run CUDA implementation (default: v8)
+# 2. Run CUDA implementation (default: v9)
 ./run.sh <num_gpus>
-./run.sh 2                                           # v8 on 2 GPUs
+./run.sh 2                                           # v9 on 2 GPUs
+./run.sh 2 src/cuda_impl/flashdmoe_deepseek_v8.cu    # v8 on 2 GPUs
 ./run.sh 2 src/cuda_impl/flashdmoe_deepseek_v7.cu    # v7 on 2 GPUs
-./run.sh 2 src/cuda_impl/flashdmoe_deepseek_v6.cu    # v6 on 2 GPUs
 
 # 3. Benchmark PyTorch reference (single-GPU baseline)
 modal run runner.py::run_benchmark --config large     # GPU (via Modal)
@@ -24,43 +24,45 @@ Tested on Modal A100-40GB GPUs with `moe_large` configuration (32,768 tokens, 64
 
 ### FlashDMoE CUDA vs PyTorch Reference
 
-| Implementation               | Device      | Time (ms) | Throughput (tok/s) | vs PyTorch |
-| ---------------------------- | ----------- | --------- | ------------------ | ---------- |
-| PyTorch Reference            | 1× A100     | 30.1      | 1,087,023          | 1.0×       |
-| FlashDMoE v4 (naive matmul)  | 2× A100     | 3,751     | 8,736              | 0.008×     |
-| FlashDMoE v5 (cuBLAS)        | 2× A100     | 2,521     | 13,006             | 0.012×     |
-| FlashDMoE v5 + GPU return    | 2× A100     | 1,321     | 24,818             | 0.023×     |
-| FlashDMoE v6 (paper-aligned) | 2× A100     | 789       | 41,502             | 0.038×     |
-| FlashDMoE v6 + opt round 1   | 2× A100     | 324       | 101,169            | 0.093×     |
-| FlashDMoE v6 + batch recv    | 2× A100     | 209       | 156,856            | 0.144×     |
-| FlashDMoE v7 (overlapped)    | 2× A100     | 99        | 331,493            | 0.305×     |
-| **FlashDMoE v8 (opt accum)** | **2× A100** | **96**    | **342,070**        | **0.315×** |
+| Implementation                | Device      | Time (ms) | Throughput (tok/s) | vs PyTorch |
+| ----------------------------- | ----------- | --------- | ------------------ | ---------- |
+| PyTorch Reference             | 1× A100     | 30.1      | 1,087,023          | 1.0×       |
+| FlashDMoE v4 (naive matmul)   | 2× A100     | 3,751     | 8,736              | 0.008×     |
+| FlashDMoE v5 (cuBLAS)         | 2× A100     | 2,521     | 13,006             | 0.012×     |
+| FlashDMoE v5 + GPU return     | 2× A100     | 1,321     | 24,818             | 0.023×     |
+| FlashDMoE v6 (paper-aligned)  | 2× A100     | 789       | 41,502             | 0.038×     |
+| FlashDMoE v6 + opt round 1    | 2× A100     | 324       | 101,169            | 0.093×     |
+| FlashDMoE v6 + batch recv     | 2× A100     | 209       | 156,856            | 0.144×     |
+| FlashDMoE v7 (overlapped)     | 2× A100     | 99        | 331,493            | 0.305×     |
+| FlashDMoE v8 (opt accum)      | 2× A100     | 96        | 342,070            | 0.315×     |
+| **FlashDMoE v9 (opt return)** | **2× A100** | **166**   | **197,846**        | **0.182×** |
 
 > **39× speedup** from initial v4 through profiling-driven optimization.
 
-### v8 Test Mode Timing (moe_large, 96ms)
+### v9 Test Mode Timing (moe_large, 166ms)
 
 | Phase            | Time (ms) | %     | Description                               |
 | ---------------- | --------- | ----- | ----------------------------------------- |
-| Router           | 61.9      | 64.5% | cuBLAS sigmoid + shared-memory TopK       |
-| Tφ+dispatch+xchg | 13.4      | 13.9% | Build routing table + dispatch + fcollect |
-| Expert compute   | 9.4       | 9.8%  | cuBLAS MLP for 32 local experts           |
-| Return setup     | 2.1       | 2.2%  | Destination compute + reorganize          |
-| Return comm      | 5.5       | 5.7%  | NVSHMEM per-slot send/recv                |
-| Shared expert    | 6.8       | —     | Overlapped with routed path (saved!)      |
-| Accumulate       | 0.3       | 0.4%  | Block-parallel fused scatter-add          |
-| AllGather        | 3.1       | 3.2%  | NVSHMEM fcollect final output             |
+| Router           | 99.4      | 60.0% | cuBLAS sigmoid + shared-memory TopK       |
+| Tφ+dispatch+xchg | 48.3      | 29.2% | Build routing table + dispatch + fcollect |
+| Expert compute   | 10.0      | 6.0%  | cuBLAS MLP for 32 local experts           |
+| Return setup     | 0.09      | 0.1%  | Pre-sorted layout (no reorg needed!)      |
+| Return comm      | 4.8       | 2.9%  | nvshmem_float_put_nbi per slot            |
+| Shared expert    | 37.3      | —     | Overlapped with routed path (saved!)      |
+| Accumulate       | 0.3       | 0.2%  | Block-parallel fused scatter-add          |
+| AllGather        | 2.7       | 1.6%  | NVSHMEM fcollect final output             |
 
 ### Benchmark Mode (dim=1024, inter=2816, TF32)
 
-| Version   | Time (ms) | Throughput (tok/s) | Notes                       |
-| --------- | --------- | ------------------ | --------------------------- |
-| Reference | 64        | 512,308            | PyTorch single A100         |
-| v6        | 93        | 351,668            | Sequential shared expert    |
-| v7        | 85        | 386,054            | Overlapped shared expert    |
-| **v8**    | **72**    | **452,815**        | Parallel accum + fused init |
+| Version   | Time (ms) | Throughput (tok/s) | Notes                            |
+| --------- | --------- | ------------------ | -------------------------------- |
+| Reference | 64        | 512,308            | PyTorch single A100              |
+| v6        | 93        | 351,668            | Sequential shared expert         |
+| v7        | 85        | 386,054            | Overlapped shared expert         |
+| v8        | 72        | 452,815            | Parallel accum + fused init      |
+| **v9**    | **66**    | **496,925**        | Pre-sorted return + bulk put_nbi |
 
-> v8 benchmark reaches **88%** of single-GPU PyTorch reference throughput while distributing across 2 GPUs. The 15% improvement from v7→v8 comes from optimized accumulation (17ms → 1ms) and AllGather (eliminated D2D copy).
+> v9 benchmark reaches **97%** of single-GPU PyTorch reference throughput while distributing across 2 GPUs. Return setup dropped from 6ms to 0.09ms via pre-sorted layout, and return comm improved via per-slot `nvshmem_float_put_nbi`.
 
 ### Optimization History
 
@@ -73,21 +75,24 @@ Tested on Modal A100-40GB GPUs with `moe_large` configuration (32,768 tokens, 64
 | v6 opt 2 | Batch receive all experts in one kernel (1 sync vs 32)         | 101,169 → 156,856 tok/s (+55%)  |
 | v6 → v7  | Pre-allocated workspace, overlapped shared expert pipeline     | 156,856 → 331,493 tok/s (+111%) |
 | v7 → v8  | Block-parallel accumulate, fused init, direct nvshmem accum    | 386,054 → 452,815 tok/s (+17%)  |
+| v8 → v9  | Pre-sorted return layout, bulk per-slot nvshmem_float_put_nbi  | 452,815 → 496,925 tok/s (+10%)  |
 | v7 bench | TF32 tensor cores + cuBLAS warmup (dim=1024, inter=2816)       | 386,054 tok/s (benchmark)       |
 | v8 bench | Parallel accum + fused init + direct fcollect                  | 452,815 tok/s (benchmark)       |
+| v9 bench | Pre-sorted return + bulk put_nbi per slot                      | 496,925 tok/s (benchmark)       |
 
 ### CUDA Version Comparison (2× A100, 32K tokens)
 
-| Version        | Architecture                      | Communication                                    | Expert Compute                        | Throughput  |
-| -------------- | --------------------------------- | ------------------------------------------------ | ------------------------------------- | ----------- |
-| v1 (baseline)  | Separate kernels                  | CPU-side packing + NVSHMEM put                   | Per-expert kernel launches            | —           |
-| v2 (fused)     | Device helpers, fused router      | CPU-side packing                                 | Single kernel, 1 block/expert         | —           |
-| v3 (symmetric) | Symmetric tensor Tφ               | GPU-side dispatch + flag polling                 | 1 block/expert                        | —           |
-| v4             | Symmetric tensor Tφ + scratchpad  | GPU dispatch + Tφ-aware polling                  | Fused kernel, per-expert scratchpad   | 8,736       |
-| v5             | cuBLAS Tensor Cores               | Bulk NVSHMEM puts + GPU return                   | cuBLAS SGEMM per expert               | 24,818      |
-| v6             | Paper-aligned unified sym tensor  | Batch recv + bulk dispatch + stream overlap      | cuBLAS + SwiGLU kernel                | 156,856     |
-| **v7**         | **Pre-alloc workspace + overlap** | **Atomic flag polling + overlapped shared exp**  | **Dual cuBLAS handles + TF32**        | **386,054** |
-| **v8**         | **Optimized accumulation**        | **Pre-computed return counts + direct fcollect** | **Block-parallel accum + fused init** | **452,815** |
+| Version        | Architecture                      | Communication                                   | Expert Compute                       | Throughput  |
+| -------------- | --------------------------------- | ----------------------------------------------- | ------------------------------------ | ----------- |
+| v1 (baseline)  | Separate kernels                  | CPU-side packing + NVSHMEM put                  | Per-expert kernel launches           | —           |
+| v2 (fused)     | Device helpers, fused router      | CPU-side packing                                | Single kernel, 1 block/expert        | —           |
+| v3 (symmetric) | Symmetric tensor Tφ               | GPU-side dispatch + flag polling                | 1 block/expert                       | —           |
+| v4             | Symmetric tensor Tφ + scratchpad  | GPU dispatch + Tφ-aware polling                 | Fused kernel, per-expert scratchpad  | 8,736       |
+| v5             | cuBLAS Tensor Cores               | Bulk NVSHMEM puts + GPU return                  | cuBLAS SGEMM per expert              | 24,818      |
+| v6             | Paper-aligned unified sym tensor  | Batch recv + bulk dispatch + stream overlap     | cuBLAS + SwiGLU kernel               | 156,856     |
+| **v7**         | **Pre-alloc workspace + overlap** | **Atomic flag polling + overlapped shared exp** | **Dual cuBLAS handles + TF32**       | **386,054** |
+| v8             | Optimized accumulation            | Pre-computed return counts + direct fcollect    | Block-parallel accum + fused init    | 452,815     |
+| **v9**         | **Pre-sorted return path**        | **Bulk put_nbi per slot + pre-sorted layout**   | **Eliminated return reorg entirely** | **496,925** |
 
 ## Architecture
 
