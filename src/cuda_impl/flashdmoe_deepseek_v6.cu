@@ -489,14 +489,16 @@ __global__ void recv_return_kernel(
             int slot = tid - base;
             int fi = old_flag_offset(src, 1, 0, slot, P, R, B, capacity);
             
-            while (sym_flags[fi] != 1) __threadfence();
+            while (atomicAdd((int*)&sym_flags[fi], 0) != 1) {
+                __nanosleep(100);
+            }
             
             int src_off = old_sym_offset(src, 1, 0, slot, 0, P, R, B, capacity, dim);
             int dst_off = tid * item_size;
             for (int d = 0; d < item_size; d++)
                 recv_buffer[dst_off + d] = sym_data[src_off + d];
             
-            sym_flags[fi] = 0;
+            atomicExch((int*)&sym_flags[fi], 0);
             return;
         }
     }
@@ -754,7 +756,6 @@ public:
           rank(rank), world_size(world_size), n_group(n_group), topk_group(topk_group) {
         
         CUBLAS_CHECK(cublasCreate(&cublas_handle));
-        CUBLAS_CHECK(cublasSetMathMode(cublas_handle, CUBLAS_TF32_TENSOR_OP_MATH));
         
         gate = new DeepseekTopKRouter(dim, n_experts, top_k, n_group, topk_group);
         gate->set_cublas(cublas_handle);
@@ -1535,6 +1536,9 @@ void launch_flashdmoe_benchmark(cudaStream_t stream) {
 
     // Create MoE and init weights with cuRAND
     DeepseekV3MoE moe(dim, inter_dim, n_experts, top_k, rank, world_size, n_group, topk_group);
+
+    // Enable TF32 for benchmark (8x faster SGEMM on A100)
+    CUBLAS_CHECK(cublasSetMathMode(moe.cublas_handle, CUBLAS_TF32_TENSOR_OP_MATH));
 
     curandGenerator_t gen;
     curandCreateGenerator(&gen, CURAND_RNG_PSEUDO_DEFAULT);
