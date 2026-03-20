@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 
 NGPUS=${1:-2}
-SOURCE_FILE=${2:-src/cuda_impl/flashdmoe_deepseek_v7.cu}
+SOURCE_FILE=${2:-src/cuda_impl/flashdmoe_deepseek_v8.cu}
 
 if [ ! -f "$SOURCE_FILE" ]; then
   echo "Error: Source file '$SOURCE_FILE' not found"
