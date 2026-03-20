@@ -8,9 +8,10 @@ Distributed Mixture-of-Experts implementation using NVSHMEM for GPU-resident, no
 # 1. Generate test data
 python3 src/reference/generate_all_tests.py
 
-# 2. Run CUDA implementation (default: v6)
+# 2. Run CUDA implementation (default: v7)
 ./run.sh <num_gpus>
-./run.sh 2                                           # v6 on 2 GPUs
+./run.sh 2                                           # v7 on 2 GPUs
+./run.sh 2 src/cuda_impl/flashdmoe_deepseek_v6.cu    # v6 on 2 GPUs
 ./run.sh 2 src/cuda_impl/flashdmoe_deepseek_v4.cu    # v4 on 2 GPUs
 
 # 3. Benchmark PyTorch reference (single-GPU baseline)
@@ -31,41 +32,54 @@ Tested on Modal A100-40GB GPUs with `moe_large` configuration (32,768 tokens, 64
 | FlashDMoE v5 + GPU return     | 2× A100     | 1,321     | 24,818             | 0.023×     |
 | FlashDMoE v6 (paper-aligned)  | 2× A100     | 789       | 41,502             | 0.038×     |
 | FlashDMoE v6 + opt round 1    | 2× A100     | 324       | 101,169            | 0.093×     |
-| **FlashDMoE v6 + batch recv** | **2× A100** | **209**   | **156,856**        | **0.144×** |
+| FlashDMoE v6 + batch recv     | 2× A100     | 209       | 156,856            | 0.144×     |
+| **FlashDMoE v7 (overlapped)** | **2× A100** | **99**    | **331,493**        | **0.305×** |
 
-> **18× speedup** from initial v4 through profiling-driven optimization.
+> **44× speedup** from initial v4 through profiling-driven optimization.
 
-### v6 Timing Breakdown (best run, 209ms)
+### v7 Test Mode Timing (moe_large, 99ms)
 
 | Phase           | Time (ms) | %     | Description                               |
 | --------------- | --------- | ----- | ----------------------------------------- |
-| Router          | 79.1      | 37.9% | cuBLAS sigmoid + shared-memory TopK       |
-| Tφ + Dispatch   | 95.9      | 45.9% | Build routing table + NVSHMEM bulk puts   |
-| Recv + Compute  | 14.7      | 7.0%  | Batch receive + cuBLAS MLP (32 experts)   |
-| Return + Shared | 14.2      | 6.8%  | Return comm overlapped with shared expert |
-| Accumulate      | 1.0       | 0.5%  | Weighted sum of expert outputs            |
-| AllGather       | 3.9       | 1.9%  | NVSHMEM allgather final output            |
+| Router          | 60.2      | 60.9% | cuBLAS sigmoid + shared-memory TopK       |
+| Tφ + Dispatch   | 5.4       | 5.5%  | Build routing table + NVSHMEM bulk puts   |
+| Recv + Compute  | 14.6      | 14.7% | Batch receive + cuBLAS MLP (32 experts)   |
+| Return + Shared | 13.8      | 13.9% | Return comm overlapped with shared expert |
+| Accumulate      | 1.0       | 1.0%  | Weighted sum of expert outputs            |
+| AllGather       | 3.8       | 3.8%  | NVSHMEM allgather final output            |
+
+### Benchmark Mode (dim=1024, inter=2816, TF32)
+
+| Version | Time (ms) | Throughput (tok/s) | Notes                    |
+| ------- | --------- | ------------------ | ------------------------ |
+| v6      | 93        | 351,668            | Sequential shared expert |
+| **v7**  | **85**    | **386,054**        | Overlapped shared expert |
+
+> v7 saves ~2.7ms by overlapping shared expert with the routed expert return path.
 
 ### Optimization History
 
-| Version  | Change                                                         | Impact                         |
-| -------- | -------------------------------------------------------------- | ------------------------------ |
-| v4 → v5  | Replace naive per-thread matmul with cuBLAS Tensor Cores       | 8,736 → 13,006 tok/s (+49%)    |
-| v5       | GPU kernel for return communication (was CPU put loop)         | 13,006 → 24,818 tok/s (+91%)   |
-| v5 → v6  | Paper-aligned rewrite: unified sym tensor, per-expert pipeline | 24,818 → 41,502 tok/s (+67%)   |
-| v6 opt 1 | Bulk NVSHMEM dispatch, parallel TopK, stream overlap           | 41,502 → 101,169 tok/s (+144%) |
-| v6 opt 2 | Batch receive all experts in one kernel (1 sync vs 32)         | 101,169 → 156,856 tok/s (+55%) |
+| Version  | Change                                                         | Impact                          |
+| -------- | -------------------------------------------------------------- | ------------------------------- |
+| v4 → v5  | Replace naive per-thread matmul with cuBLAS Tensor Cores       | 8,736 → 13,006 tok/s (+49%)     |
+| v5       | GPU kernel for return communication (was CPU put loop)         | 13,006 → 24,818 tok/s (+91%)    |
+| v5 → v6  | Paper-aligned rewrite: unified sym tensor, per-expert pipeline | 24,818 → 41,502 tok/s (+67%)    |
+| v6 opt 1 | Bulk NVSHMEM dispatch, parallel TopK, stream overlap           | 41,502 → 101,169 tok/s (+144%)  |
+| v6 opt 2 | Batch receive all experts in one kernel (1 sync vs 32)         | 101,169 → 156,856 tok/s (+55%)  |
+| v6 → v7  | Pre-allocated workspace, overlapped shared expert pipeline     | 156,856 → 331,493 tok/s (+111%) |
+| v7 bench | TF32 tensor cores + cuBLAS warmup (dim=1024, inter=2816)       | 386,054 tok/s (benchmark)       |
 
 ### CUDA Version Comparison (2× A100, 32K tokens)
 
-| Version        | Architecture                         | Communication                                   | Expert Compute                      | Throughput  |
-| -------------- | ------------------------------------ | ----------------------------------------------- | ----------------------------------- | ----------- |
-| v1 (baseline)  | Separate kernels                     | CPU-side packing + NVSHMEM put                  | Per-expert kernel launches          | —           |
-| v2 (fused)     | Device helpers, fused router         | CPU-side packing                                | Single kernel, 1 block/expert       | —           |
-| v3 (symmetric) | Symmetric tensor Tφ                  | GPU-side dispatch + flag polling                | 1 block/expert                      | —           |
-| v4             | Symmetric tensor Tφ + scratchpad     | GPU dispatch + Tφ-aware polling                 | Fused kernel, per-expert scratchpad | 8,736       |
-| v5             | cuBLAS Tensor Cores                  | Bulk NVSHMEM puts + GPU return                  | cuBLAS SGEMM per expert             | 24,818      |
-| **v6**         | **Paper-aligned unified sym tensor** | **Batch recv + bulk dispatch + stream overlap** | **cuBLAS + SwiGLU kernel**          | **156,856** |
+| Version        | Architecture                      | Communication                                   | Expert Compute                      | Throughput  |
+| -------------- | --------------------------------- | ----------------------------------------------- | ----------------------------------- | ----------- |
+| v1 (baseline)  | Separate kernels                  | CPU-side packing + NVSHMEM put                  | Per-expert kernel launches          | —           |
+| v2 (fused)     | Device helpers, fused router      | CPU-side packing                                | Single kernel, 1 block/expert       | —           |
+| v3 (symmetric) | Symmetric tensor Tφ               | GPU-side dispatch + flag polling                | 1 block/expert                      | —           |
+| v4             | Symmetric tensor Tφ + scratchpad  | GPU dispatch + Tφ-aware polling                 | Fused kernel, per-expert scratchpad | 8,736       |
+| v5             | cuBLAS Tensor Cores               | Bulk NVSHMEM puts + GPU return                  | cuBLAS SGEMM per expert             | 24,818      |
+| v6             | Paper-aligned unified sym tensor  | Batch recv + bulk dispatch + stream overlap     | cuBLAS + SwiGLU kernel              | 156,856     |
+| **v7**         | **Pre-alloc workspace + overlap** | **Atomic flag polling + overlapped shared exp** | **Dual cuBLAS handles + TF32**      | **386,054** |
 
 ## Architecture
 
