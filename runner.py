@@ -145,6 +145,55 @@ def run_8_bench(code_path: str, tokens: int = 32768, dim: int = 1024,
     os.environ["NVSHMEM_SYMMETRIC_SIZE"] = str(14 * 1024**3)  # 14 GB
     _run_nvshmem(code_path, 8)
 
+# ============================================================================
+# Weak scaling on A100-80GB: tokens_per_gpu held constant, total = tpg * N
+# ============================================================================
+
+def _bench_env(tokens: int, dim: int, inter: int, experts: int, topk: int,
+               ngroup: int, topkgroup: int, sym_size_gb: int):
+    import os
+    os.environ["BENCHMARK_MODE"] = "1"
+    os.environ["BM_TOKENS"] = str(tokens)
+    os.environ["BM_DIM"] = str(dim)
+    os.environ["BM_INTER"] = str(inter)
+    os.environ["BM_EXPERTS"] = str(experts)
+    os.environ["BM_TOPK"] = str(topk)
+    os.environ["BM_NGROUP"] = str(ngroup)
+    os.environ["BM_TOPKGROUP"] = str(topkgroup)
+    os.environ["NVSHMEM_SYMMETRIC_SIZE"] = str(sym_size_gb * 1024**3)
+
+@app.function(gpu="A100-80GB:1", image=image, timeout=900)
+def run_1_weak(code_path: str, tokens_per_gpu: int = 32768, dim: int = 1024,
+               inter: int = 2816, experts: int = 64, topk: int = 6,
+               ngroup: int = 8, topkgroup: int = 4):
+    """Weak-scaling baseline: 1 GPU at tokens_per_gpu."""
+    _bench_env(tokens_per_gpu * 1, dim, inter, experts, topk, ngroup, topkgroup, 60)
+    _run_nvshmem(code_path, 1)
+
+@app.function(gpu="A100-80GB:2", image=image, timeout=900)
+def run_2_weak(code_path: str, tokens_per_gpu: int = 32768, dim: int = 1024,
+               inter: int = 2816, experts: int = 64, topk: int = 6,
+               ngroup: int = 8, topkgroup: int = 4):
+    """Weak-scaling: 2 GPUs at tokens_per_gpu each (total = 2 * tpg)."""
+    _bench_env(tokens_per_gpu * 2, dim, inter, experts, topk, ngroup, topkgroup, 60)
+    _run_nvshmem(code_path, 2)
+
+@app.function(gpu="A100-80GB:4", image=image, timeout=900)
+def run_4_weak(code_path: str, tokens_per_gpu: int = 32768, dim: int = 1024,
+               inter: int = 2816, experts: int = 64, topk: int = 6,
+               ngroup: int = 8, topkgroup: int = 4):
+    """Weak-scaling: 4 GPUs at tokens_per_gpu each (total = 4 * tpg)."""
+    _bench_env(tokens_per_gpu * 4, dim, inter, experts, topk, ngroup, topkgroup, 60)
+    _run_nvshmem(code_path, 4)
+
+@app.function(gpu="A100-80GB:8", image=image, timeout=900)
+def run_8_weak(code_path: str, tokens_per_gpu: int = 32768, dim: int = 1024,
+               inter: int = 2816, experts: int = 64, topk: int = 6,
+               ngroup: int = 8, topkgroup: int = 4):
+    """Weak-scaling: 8 GPUs at tokens_per_gpu each (total = 8 * tpg)."""
+    _bench_env(tokens_per_gpu * 8, dim, inter, experts, topk, ngroup, topkgroup, 60)
+    _run_nvshmem(code_path, 8)
+
 @app.function(gpu="A100-40GB:1", image=image, timeout=600)
 def run_benchmark(config: str = "all"):
     """Run PyTorch reference benchmark on A100 GPU."""

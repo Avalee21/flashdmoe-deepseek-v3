@@ -316,8 +316,8 @@ __global__ void send_return_kernel(
         int base = offsets[dst]; int count = counts[dst];
         if (tid >= base && tid < base + count) {
             int slot = tid - base;
-            int src_off = tid * result_size;
-            int dst_data = old_sym_offset(rank, 1, 0, slot, 0, P, R, B, capacity, dim);
+            size_t src_off = (size_t)tid * result_size;
+            size_t dst_data = old_sym_offset(rank, 1, 0, slot, 0, P, R, B, capacity, dim);
             nvshmem_float_put_nbi(&sym_data[dst_data], &sorted_buffer[src_off], result_size, dst);
             nvshmem_fence();
             nvshmem_int_p((int*)&sym_flags[old_flag_offset(rank, 1, 0, slot, P, R, B, capacity)], 1, dst);
@@ -338,12 +338,12 @@ __global__ void recv_return_kernel(
         int base = offsets[src]; int count = counts[src];
         if (tid >= base && tid < base + count) {
             int slot = tid - base;
-            int fi = old_flag_offset(src, 1, 0, slot, P, R, B, capacity);
+            size_t fi = old_flag_offset(src, 1, 0, slot, P, R, B, capacity);
             while (atomicAdd((int*)&sym_flags[fi], 0) != 1) {
                 __nanosleep(100);
             }
-            int src_off = old_sym_offset(src, 1, 0, slot, 0, P, R, B, capacity, dim);
-            int dst_off = tid * item_size;
+            size_t src_off = old_sym_offset(src, 1, 0, slot, 0, P, R, B, capacity, dim);
+            size_t dst_off = (size_t)tid * item_size;
             for (int d = 0; d < item_size; d++)
                 recv_buffer[dst_off + d] = sym_data[src_off + d];
             atomicExch((int*)&sym_flags[fi], 0);
@@ -1190,10 +1190,9 @@ void launch_flashdmoe_benchmark(cudaStream_t stream) {
         printf("Rank %d: nvshmem_malloc failed for return sym\n", rank);
         free(h_sym_tensor); nvshmem_barrier_all(); nvshmem_global_exit(1); return;
     }
-    int init_d = (int)(ret_data < (size_t)INT_MAX ? ret_data : INT_MAX);
-    int init_f = (int)(ret_flags < (size_t)INT_MAX ? ret_flags : INT_MAX);
-    init_memory_kernel<<<(max(init_d, init_f)+255)/256, 256>>>(
-        h_sym_tensor->data, (int*)h_sym_tensor->flags, (size_t)init_d, (size_t)init_f);
+    size_t init_max = max(ret_data, ret_flags);
+    init_memory_kernel<<<(init_max+255)/256, 256>>>(
+        h_sym_tensor->data, (int*)h_sym_tensor->flags, ret_data, ret_flags);
     CUDA_CHECK(cudaDeviceSynchronize());
     SymmetricTensor* d_sym_tensor;
     CUDA_CHECK(cudaMalloc(&d_sym_tensor, sizeof(SymmetricTensor)));
@@ -1246,8 +1245,8 @@ void launch_flashdmoe_benchmark(cudaStream_t stream) {
     if (rank == 0) printf("Warmup run...\n");
     moe.forward(d_input, d_output, num_tokens, d_sym_tensor, ws, stream, false);
 
-    init_memory_kernel<<<(max(init_d, init_f)+255)/256, 256>>>(
-        h_sym_tensor->data, (int*)h_sym_tensor->flags, (size_t)init_d, (size_t)init_f);
+    init_memory_kernel<<<(init_max+255)/256, 256>>>(
+        h_sym_tensor->data, (int*)h_sym_tensor->flags, ret_data, ret_flags);
     CUDA_CHECK(cudaDeviceSynchronize());
     reset_moe_workspace(ws);
 
