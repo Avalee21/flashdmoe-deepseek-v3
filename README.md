@@ -64,6 +64,31 @@ Tested on Modal A100-40GB GPUs with `moe_large` configuration (32,768 tokens, 64
 
 > v9 benchmark reaches **97%** of single-GPU PyTorch reference throughput while distributing across 2 GPUs. Return setup dropped from 6ms to 0.09ms via pre-sorted layout, and return comm improved via per-slot `nvshmem_float_put_nbi`.
 
+### Multi-GPU Scaling (v9 Benchmark Mode, 65,536 tokens, dim=1024, inter=2816)
+
+Strong-scaling sweep on Modal A100-40GB (single node, NVLink). Total token batch held constant at 65,536; per-GPU work shrinks as N grows.
+
+| GPUs | Tokens/GPU | Total (ms) | Throughput (tok/s) | Speedup vs N=2 | Efficiency | Comm % of total |
+| ---- | ---------- | ---------- | ------------------ | -------------- | ---------- | --------------- |
+| 2    | 32,768     | 136.7      |   479,437          | 1.00× (base)   | 1.00       | 70.5%           |
+| 4    | 16,384     |  89.0      |   736,496          | 1.54×          | 0.77       | 77.4%           |
+| 8    |  8,192     |  58.3      | 1,125,077          | 2.35×          | 0.59       | 82.7%           |
+
+**Phase breakdown (ms):**
+
+| GPUs | Router | Tφ+disp+xchg | Expert compute | Return comm | AllGather | Shared (overlapped) |
+| ---- | ------ | ------------ | -------------- | ----------- | --------- | ------------------- |
+| 2    | 0.64   | 38.6         | 37.6           | 39.1        | 18.7      | 5.3                 |
+| 4    | 0.43   | 24.9         | 18.6           | 23.8        | 20.2      | 2.7                 |
+| 8    | 0.23   | 14.1         |  9.3           | 13.4        | 20.6      | 1.4                 |
+
+**Observations:**
+
+- Throughput grows **2.35× from 2→8 GPUs** (4.7× of theoretical 8×). Per-GPU compute halves cleanly each step, but communication scales sub-linearly.
+- **AllGather dominates the 8-GPU bottleneck** (20.6 ms ≈ 35% of total) — it stays roughly constant in absolute time as N grows because each rank gathers the full output, so its share of runtime balloons.
+- Dispatch+exchange and return comm each halve from 2→8 GPUs (38.6→14.1 ms and 39.1→13.4 ms), tracking the per-GPU token count.
+- **Communication overhead climbs from 70% (N=2) to 83% (N=8)** of total runtime, confirming that further scaling is bandwidth-bound rather than compute-bound on this single-node NVLink topology.
+
 ### Optimization History
 
 | Version  | Change                                                         | Impact                          |

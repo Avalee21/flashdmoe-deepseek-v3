@@ -42,15 +42,15 @@ struct SymTensor {
     int P, R, B, E, C, H;
 };
 
-__device__ __host__ inline int sym6_offset(
+__device__ __host__ inline size_t sym6_offset(
     int p, int r, int b, int e, int c, int h,
     int P, int R, int B, int E, int C, int H) {
-    return (((((p*R+r)*B+b)*E+e)*C+c)*H+h);
+    return (((((size_t)p*R+r)*B+b)*E+e)*C+c)*H+h;
 }
-__device__ __host__ inline int sym6_flag_offset(
+__device__ __host__ inline size_t sym6_flag_offset(
     int p, int r, int b, int e, int c,
     int P, int R, int B, int E, int C) {
-    return ((((p*R+r)*B+b)*E+e)*C+c);
+    return ((((size_t)p*R+r)*B+b)*E+e)*C+c;
 }
 
 // Old SymmetricTensor for return path
@@ -59,15 +59,15 @@ struct SymmetricTensor {
     volatile int* flags;
     int P, R, B, capacity, dim;
 };
-__device__ __host__ inline int old_sym_offset(
+__device__ __host__ inline size_t old_sym_offset(
     int p, int r, int b, int slot, int d,
     int P, int R, int B, int capacity, int dim) {
-    return ((((p*R+r)*B+b)*capacity+slot)*dim+d);
+    return ((((size_t)p*R+r)*B+b)*capacity+slot)*dim+d;
 }
-__device__ __host__ inline int old_flag_offset(
+__device__ __host__ inline size_t old_flag_offset(
     int p, int r, int b, int slot,
     int P, int R, int B, int capacity) {
-    return (((p*R+r)*B+b)*capacity+slot);
+    return (((size_t)p*R+r)*B+b)*capacity+slot;
 }
 
 // ============================================================================
@@ -199,7 +199,7 @@ __global__ void dispatch_kernel(
         int local_token_idx = global_token_id - token_offset;
         if (local_token_idx < 0 || local_token_idx >= num_tokens) continue;
         int global_expert_id = dest_rank * experts_per_rank + local_expert;
-        int base = sym6_offset(dest_rank, 0, rank, local_expert, slot, 0,
+        size_t base = sym6_offset(dest_rank, 0, rank, local_expert, slot, 0,
                                sym->P, sym->R, sym->B, sym->E, sym->C, sym->H);
         if (dest_rank == rank) {
             sym->data[base + 0] = (float)global_token_id;
@@ -208,7 +208,7 @@ __global__ void dispatch_kernel(
             for (int h = 0; h < hidden_dim; h++)
                 sym->data[base + 3 + h] = input_activations[local_token_idx * hidden_dim + h];
             __threadfence();
-            int fi = sym6_flag_offset(dest_rank, 0, rank, local_expert, slot,
+            size_t fi = sym6_flag_offset(dest_rank, 0, rank, local_expert, slot,
                                       sym->P, sym->R, sym->B, sym->E, sym->C);
             sym->flags[fi] = 1;
         } else {
@@ -219,7 +219,7 @@ __global__ void dispatch_kernel(
                                   &input_activations[local_token_idx * hidden_dim],
                                   hidden_dim, dest_rank);
             nvshmem_fence();
-            int fi = sym6_flag_offset(dest_rank, 0, rank, local_expert, slot,
+            size_t fi = sym6_flag_offset(dest_rank, 0, rank, local_expert, slot,
                                       sym->P, sym->R, sym->B, sym->E, sym->C);
             nvshmem_int_p((int*)&sym->flags[fi], 1, dest_rank);
         }
@@ -242,7 +242,7 @@ __global__ void recv_all_experts_kernel(
 
     if (src == rank) {
         for (int slot = threadIdx.x; slot < count; slot += blockDim.x) {
-            int base = sym6_offset(rank, 0, rank, local_expert, slot, 0,
+            size_t base = sym6_offset(rank, 0, rank, local_expert, slot, 0,
                                    sym->P, sym->R, sym->B, sym->E, sym->C, sym->H);
             int pos = write_base + slot;
             for (int i = 0; i < item_size; i++)
@@ -250,10 +250,10 @@ __global__ void recv_all_experts_kernel(
         }
     } else {
         for (int slot = threadIdx.x; slot < count; slot += blockDim.x) {
-            int fi = sym6_flag_offset(rank, 0, src, local_expert, slot,
+            size_t fi = sym6_flag_offset(rank, 0, src, local_expert, slot,
                                       sym->P, sym->R, sym->B, sym->E, sym->C);
             while (atomicAdd((int*)&sym->flags[fi], 0) == 0) { __nanosleep(100); }
-            int base = sym6_offset(rank, 0, src, local_expert, slot, 0,
+            size_t base = sym6_offset(rank, 0, src, local_expert, slot, 0,
                                    sym->P, sym->R, sym->B, sym->E, sym->C, sym->H);
             int pos = write_base + slot;
             for (int i = 0; i < item_size; i++)
@@ -372,8 +372,8 @@ __global__ void accumulate_results_parallel_kernel(
         atomicAdd(&dst[d], src[d]);
 }
 
-__global__ void init_memory_kernel(float* data, int* flags, int data_size, int flag_size) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+__global__ void init_memory_kernel(float* data, int* flags, size_t data_size, size_t flag_size) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < data_size) data[idx] = 0.0f;
     if (idx < flag_size) flags[idx] = 0;
 }
@@ -464,10 +464,18 @@ MoEWorkspace* create_moe_workspace(
 
     ws->h_sym.data = (float*)nvshmem_malloc(sym_data_size * sizeof(float));
     ws->h_sym.flags = (int*)nvshmem_malloc(ws->sym_flag_count * sizeof(int));
+    if (!ws->h_sym.data || !ws->h_sym.flags) {
+        printf("create_moe_workspace: nvshmem_malloc failed for dispatch sym "
+               "(data=%.2f GB, flags=%.2f GB). Increase NVSHMEM_SYMMETRIC_SIZE "
+               "or reduce tokens/expert_capacity.\n",
+               sym_data_size * sizeof(float) / 1e9,
+               ws->sym_flag_count * sizeof(int) / 1e9);
+        nvshmem_global_exit(1);
+    }
 
-    int init_max = (int)max(sym_data_size, ws->sym_flag_count);
+    size_t init_max = max(sym_data_size, ws->sym_flag_count);
     init_memory_kernel<<<(init_max+255)/256, 256>>>(
-        ws->h_sym.data, (int*)ws->h_sym.flags, (int)sym_data_size, (int)ws->sym_flag_count);
+        ws->h_sym.data, (int*)ws->h_sym.flags, sym_data_size, ws->sym_flag_count);
     CUDA_CHECK(cudaDeviceSynchronize());
 
     CUDA_CHECK(cudaMalloc(&ws->d_sym, sizeof(SymTensor)));
@@ -1058,16 +1066,16 @@ void launch_flashdmoe(cudaStream_t stream) {
     SymmetricTensor* h_sym_tensor = (SymmetricTensor*)malloc(sizeof(SymmetricTensor));
     h_sym_tensor->P = world_size; h_sym_tensor->R = 2; h_sym_tensor->B = 2;
     h_sym_tensor->capacity = MAX_CAPACITY; h_sym_tensor->dim = item_size;
-    size_t data_size = world_size * 2 * 2 * MAX_CAPACITY * item_size * sizeof(float);
-    size_t flag_size = world_size * 2 * 2 * MAX_CAPACITY * sizeof(int);
+    size_t data_size = (size_t)world_size * 2 * 2 * MAX_CAPACITY * item_size * sizeof(float);
+    size_t flag_size = (size_t)world_size * 2 * 2 * MAX_CAPACITY * sizeof(int);
     h_sym_tensor->data = (float*)nvshmem_malloc(data_size);
     h_sym_tensor->flags = (int*)nvshmem_malloc(flag_size);
     if (!h_sym_tensor->data || !h_sym_tensor->flags) {
         printf("Rank %d: nvshmem_malloc failed!\n", rank);
         free(h_sym_tensor); nvshmem_barrier_all(); nvshmem_global_exit(1); return;
     }
-    int total_elements = world_size * 2 * 2 * MAX_CAPACITY * item_size;
-    int total_flags = world_size * 2 * 2 * MAX_CAPACITY;
+    size_t total_elements = (size_t)world_size * 2 * 2 * MAX_CAPACITY * item_size;
+    size_t total_flags = (size_t)world_size * 2 * 2 * MAX_CAPACITY;
     init_memory_kernel<<<(max(total_elements, total_flags)+255)/256, 256>>>(
         h_sym_tensor->data, (int*)h_sym_tensor->flags, total_elements, total_flags);
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -1076,7 +1084,9 @@ void launch_flashdmoe(cudaStream_t stream) {
     CUDA_CHECK(cudaMemcpy(d_sym_tensor, h_sym_tensor, sizeof(SymmetricTensor), cudaMemcpyHostToDevice));
     nvshmem_barrier_all();
 
-    int expert_capacity = (tokens_per_gpu * top_k) / experts_per_rank + 128;
+    // Per-(src,dest,expert) slot capacity. Uniform routing yields
+    // tokens_per_gpu*top_k/n_experts per slot; allow 2.5x for skew + 128 floor.
+    int expert_capacity = (int)(2.5f * (tokens_per_gpu * top_k) / n_experts) + 128;
     MoEWorkspace* ws = create_moe_workspace(world_size, experts_per_rank, expert_capacity,
                                              dim, inter_dim, top_k, tokens_per_gpu);
     nvshmem_barrier_all();
@@ -1183,14 +1193,16 @@ void launch_flashdmoe_benchmark(cudaStream_t stream) {
     int init_d = (int)(ret_data < (size_t)INT_MAX ? ret_data : INT_MAX);
     int init_f = (int)(ret_flags < (size_t)INT_MAX ? ret_flags : INT_MAX);
     init_memory_kernel<<<(max(init_d, init_f)+255)/256, 256>>>(
-        h_sym_tensor->data, (int*)h_sym_tensor->flags, init_d, init_f);
+        h_sym_tensor->data, (int*)h_sym_tensor->flags, (size_t)init_d, (size_t)init_f);
     CUDA_CHECK(cudaDeviceSynchronize());
     SymmetricTensor* d_sym_tensor;
     CUDA_CHECK(cudaMalloc(&d_sym_tensor, sizeof(SymmetricTensor)));
     CUDA_CHECK(cudaMemcpy(d_sym_tensor, h_sym_tensor, sizeof(SymmetricTensor), cudaMemcpyHostToDevice));
     nvshmem_barrier_all();
 
-    int expert_capacity = (tokens_per_gpu * top_k) / experts_per_rank + 128;
+    // Per-(src,dest,expert) slot capacity. Uniform routing yields
+    // tokens_per_gpu*top_k/n_experts per slot; allow 2.5x for skew + 128 floor.
+    int expert_capacity = (int)(2.5f * (tokens_per_gpu * top_k) / n_experts) + 128;
     MoEWorkspace* ws = create_moe_workspace(world_size, experts_per_rank, expert_capacity,
                                              dim, inter_dim, top_k, tokens_per_gpu);
     nvshmem_barrier_all();
@@ -1235,7 +1247,7 @@ void launch_flashdmoe_benchmark(cudaStream_t stream) {
     moe.forward(d_input, d_output, num_tokens, d_sym_tensor, ws, stream, false);
 
     init_memory_kernel<<<(max(init_d, init_f)+255)/256, 256>>>(
-        h_sym_tensor->data, (int*)h_sym_tensor->flags, init_d, init_f);
+        h_sym_tensor->data, (int*)h_sym_tensor->flags, (size_t)init_d, (size_t)init_f);
     CUDA_CHECK(cudaDeviceSynchronize());
     reset_moe_workspace(ws);
 
