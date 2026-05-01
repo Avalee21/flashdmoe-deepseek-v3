@@ -35,9 +35,11 @@ Tested on Modal A100-40GB GPUs with `moe_large` configuration (32,768 tokens, 64
 | FlashDMoE v6 + batch recv     | 2× A100     | 209       | 156,856            | 0.144×     |
 | FlashDMoE v7 (overlapped)     | 2× A100     | 99        | 331,493            | 0.305×     |
 | FlashDMoE v8 (opt accum)      | 2× A100     | 96        | 342,070            | 0.315×     |
-| **FlashDMoE v9 (opt return)** | **2× A100** | **166**   | **197,846**        | **0.182×** |
+| **FlashDMoE v9 (opt return)** †| **2× A100**| **166**   | **197,846**        | **0.182×** |
 
-> **39× speedup** from initial v4 through profiling-driven optimization.
+> † v9 row above is **test mode with expanded full-pipeline timing** (router=99 ms now measured separately; previously bundled). For the apples-to-apples kernel-only comparison see the **Benchmark Mode** table below: v9 reaches **496,925 tok/s** (66 ms) on the same 2× A100 setup.
+>
+> **23× speedup** v4 → v9 in test mode (8,736 → 197,846 tok/s); **57× speedup** v4 → v9 in benchmark mode (8,736 → 496,925 tok/s).
 
 ### v9 Test Mode Timing (moe_large, 166ms)
 
@@ -88,6 +90,34 @@ Strong-scaling sweep on Modal A100-40GB (single node, NVLink). Total token batch
 - **AllGather dominates the 8-GPU bottleneck** (20.6 ms ≈ 35% of total) — it stays roughly constant in absolute time as N grows because each rank gathers the full output, so its share of runtime balloons.
 - Dispatch+exchange and return comm each halve from 2→8 GPUs (38.6→14.1 ms and 39.1→13.4 ms), tracking the per-GPU token count.
 - **Communication overhead climbs from 70% (N=2) to 83% (N=8)** of total runtime, confirming that further scaling is bandwidth-bound rather than compute-bound on this single-node NVLink topology.
+
+### Weak Scaling (v9 Benchmark Mode, 32K tokens/GPU constant)
+
+Weak-scaling sweep on Modal A100-80GB (single node, NVLink). Per-GPU token count held constant at 32,768; total problem grows with N. This is the standard MoE benchmarking setup (matches DeepSpeed-MoE / Tutel methodology) — answers "can I serve 8× the batch on 8× the GPUs?"
+
+| GPUs | Total tokens | Time (ms) | Total throughput (tok/s) | Per-GPU (tok/s) | Efficiency T(1)/T(N) |
+| ---- | -----------: | --------: | -----------------------: | --------------: | -------------------: |
+| 1    |       32,768 |      81.6 |                  401,360 |         401,360 |                 1.00 |
+| 2    |       65,536 |     126.2 |                  519,101 |         259,551 |                 0.65 |
+| 4    |      131,072 |     174.2 |                  752,565 |         188,141 |                 0.47 |
+| 8    |      262,144 |     234.6 |                **1,117,187** |     139,648 |                 0.35 |
+
+**Phase breakdown (ms):**
+
+| GPUs | Tφ+disp+xchg | Expert compute | Return comm | AllGather | Comm % |
+| ---- | ------------ | -------------- | ----------- | --------- | ------ |
+| 1    | 28.0         | 40.0           |  1.0        | 10.1      |  48%   |
+| 2    | 38.4         | 36.4           | 30.4        | 18.7      |  69%   |
+| 4    | 49.0         | 34.9           | 49.6        | 38.3      |  79%   |
+| 8    | 53.4         | 32.8           | 58.1        | 87.9      |  85%   |
+
+**Observations:**
+
+- **2.78× total throughput on 8× hardware** (401K → 1.12M tok/s) — sub-linear because comm grows with N while per-GPU compute stays flat.
+- **Per-GPU compute is essentially constant** (40 → 33 ms) — the kernel is doing what it's supposed to. Compute even *speeds up* slightly because TF32 cuBLAS amortizes setup over more local experts at low N.
+- **AllGather is the dominant scaling cost**, growing from 10 ms (N=1) to 88 ms (N=8) — roughly linear with N because each rank gathers the full output.
+- **Return comm grows then saturates** (1 → 30 → 50 → 58 ms) — bandwidth-bound on NVLink at higher N.
+- The N=1 baseline shows **48% "comm" overhead even with no inter-GPU traffic** — that's NVSHMEM bookkeeping (routing-table build, fcollect setup) that doesn't actually move data. The marginal cost of going distributed is the *delta* above this baseline.
 
 ### Optimization History
 
