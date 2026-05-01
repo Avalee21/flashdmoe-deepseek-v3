@@ -35,24 +35,27 @@ Tested on Modal A100-40GB GPUs with `moe_large` configuration (32,768 tokens, 64
 | FlashDMoE v6 + batch recv     | 2× A100     | 209       | 156,856            | 0.144×     |
 | FlashDMoE v7 (overlapped)     | 2× A100     | 99        | 331,493            | 0.305×     |
 | FlashDMoE v8 (opt accum)      | 2× A100     | 96        | 342,070            | 0.315×     |
-| **FlashDMoE v9 (opt return)** †| **2× A100**| **166**   | **197,846**        | **0.182×** |
+| **FlashDMoE v9 (opt return)** †| **2× A100**| **126**   | **259,227**        | **0.238×** |
 
-> † v9 row above is **test mode with expanded full-pipeline timing** (router=99 ms now measured separately; previously bundled). For the apples-to-apples kernel-only comparison see the **Benchmark Mode** table below: v9 reaches **496,925 tok/s** (66 ms) on the same 2× A100 setup.
+> † **v9 regresses ~24% vs v8 in test mode** (dim=256). Its return-path optimizations — pre-sorted layout + bulk `nvshmem_float_put_nbi` per slot — add per-slot setup overhead that doesn't pay off at tiny transfer sizes (256 floats per slot). v9 is designed for production-scale dimensions where return communication dominates: in **benchmark mode (dim=1024)** below it reaches **496,925 tok/s** vs v8's 452,815 — a real **+10% gain** when the optimization target actually matters. Keep v8 for small-dim workloads, v9 for production dims.
 >
-> **23× speedup** v4 → v9 in test mode (8,736 → 197,846 tok/s); **57× speedup** v4 → v9 in benchmark mode (8,736 → 496,925 tok/s).
+> **39× speedup** v4 → v8 in test mode (8,736 → 342,070 tok/s).
+> **57× speedup** v4 → v9 in benchmark mode (8,736 → 496,925 tok/s).
 
-### v9 Test Mode Timing (moe_large, 166ms)
+### v9 Test Mode Timing (moe_large, 126ms)
 
 | Phase            | Time (ms) | %     | Description                               |
 | ---------------- | --------- | ----- | ----------------------------------------- |
-| Router           | 99.4      | 60.0% | cuBLAS sigmoid + shared-memory TopK       |
-| Tφ+dispatch+xchg | 48.3      | 29.2% | Build routing table + dispatch + fcollect |
-| Expert compute   | 10.0      | 6.0%  | cuBLAS MLP for 32 local experts           |
-| Return setup     | 0.09      | 0.1%  | Pre-sorted layout (no reorg needed!)      |
-| Return comm      | 4.8       | 2.9%  | nvshmem_float_put_nbi per slot            |
-| Shared expert    | 37.3      | —     | Overlapped with routed path (saved!)      |
-| Accumulate       | 0.3       | 0.2%  | Block-parallel fused scatter-add          |
-| AllGather        | 2.7       | 1.6%  | NVSHMEM fcollect final output             |
+| Router           | 96.0      | 76.0% | cuBLAS sigmoid + shared-memory TopK       |
+| Tφ+dispatch+xchg | 12.5      |  9.9% | Build routing table + dispatch + fcollect |
+| Expert compute   |  9.8      |  7.7% | cuBLAS MLP for 32 local experts           |
+| Return setup     |  0.09     |  0.1% | Pre-sorted layout (no reorg needed!)      |
+| Return comm      |  5.0      |  3.9% | nvshmem_float_put_nbi per slot            |
+| Shared expert    |  4.4      |   —   | Overlapped with routed path (saved!)      |
+| Accumulate       |  0.3      |  0.3% | Block-parallel fused scatter-add          |
+| AllGather        |  2.7      |  2.2% | NVSHMEM fcollect final output             |
+
+> Router dominates at 76% — single-GPU PyTorch reference fuses router into a single launch; here it's measured as a separate cuBLAS+TopK pipeline. Routed path itself is only 27 ms — the actual distributed work is fast.
 
 ### Benchmark Mode (dim=1024, inter=2816, TF32)
 
