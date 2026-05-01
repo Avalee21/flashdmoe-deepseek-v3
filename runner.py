@@ -64,6 +64,23 @@ app = modal.App("nvshmem2")
 def run_1(code_path: str):
     _run_nvshmem(code_path, 1)
 
+@app.function(gpu="A100-40GB:1", image=image, timeout=600)
+def run_1_bench(code_path: str, tokens: int = 32768, dim: int = 1024,
+                inter: int = 2816, experts: int = 64, topk: int = 6,
+                ngroup: int = 8, topkgroup: int = 4):
+    """Benchmark at realistic dimensions on 1 GPU (scaling baseline)."""
+    import os
+    os.environ["BENCHMARK_MODE"] = "1"
+    os.environ["BM_TOKENS"] = str(tokens)
+    os.environ["BM_DIM"] = str(dim)
+    os.environ["BM_INTER"] = str(inter)
+    os.environ["BM_EXPERTS"] = str(experts)
+    os.environ["BM_TOPK"] = str(topk)
+    os.environ["BM_NGROUP"] = str(ngroup)
+    os.environ["BM_TOPKGROUP"] = str(topkgroup)
+    os.environ["NVSHMEM_SYMMETRIC_SIZE"] = str(14 * 1024**3)  # 14 GB
+    _run_nvshmem(code_path, 1)
+
 @app.function(gpu="A100-40GB:2", image=image, timeout=600)
 def run_2(code_path: str):
     _run_nvshmem(code_path, 2)
@@ -83,12 +100,50 @@ def run_2_bench(code_path: str, tokens: int = 32768, dim: int = 1024,
     os.environ["BM_NGROUP"] = str(ngroup)
     os.environ["BM_TOPKGROUP"] = str(topkgroup)
     # Need larger symmetric heap for big dimensions
-    os.environ["NVSHMEM_SYMMETRIC_SIZE"] = str(8 * 1024**3)  # 8 GB
+    os.environ["NVSHMEM_SYMMETRIC_SIZE"] = str(14 * 1024**3)  # 14 GB
     _run_nvshmem(code_path, 2)
 
 @app.function(gpu="A100-40GB:4", image=image, timeout=600)
 def run_4(code_path: str):
     _run_nvshmem(code_path, 4)
+
+@app.function(gpu="A100-40GB:4", image=image, timeout=600)
+def run_4_bench(code_path: str, tokens: int = 32768, dim: int = 1024,
+                inter: int = 2816, experts: int = 64, topk: int = 6,
+                ngroup: int = 8, topkgroup: int = 4):
+    """Benchmark at realistic dimensions on 4 GPUs."""
+    import os
+    os.environ["BENCHMARK_MODE"] = "1"
+    os.environ["BM_TOKENS"] = str(tokens)
+    os.environ["BM_DIM"] = str(dim)
+    os.environ["BM_INTER"] = str(inter)
+    os.environ["BM_EXPERTS"] = str(experts)
+    os.environ["BM_TOPK"] = str(topk)
+    os.environ["BM_NGROUP"] = str(ngroup)
+    os.environ["BM_TOPKGROUP"] = str(topkgroup)
+    os.environ["NVSHMEM_SYMMETRIC_SIZE"] = str(14 * 1024**3)  # 14 GB
+    _run_nvshmem(code_path, 4)
+
+@app.function(gpu="A100-40GB:8", image=image, timeout=600)
+def run_8(code_path: str):
+    _run_nvshmem(code_path, 8)
+
+@app.function(gpu="A100-40GB:8", image=image, timeout=600)
+def run_8_bench(code_path: str, tokens: int = 32768, dim: int = 1024,
+                inter: int = 2816, experts: int = 64, topk: int = 6,
+                ngroup: int = 8, topkgroup: int = 4):
+    """Benchmark at realistic dimensions on 8 GPUs."""
+    import os
+    os.environ["BENCHMARK_MODE"] = "1"
+    os.environ["BM_TOKENS"] = str(tokens)
+    os.environ["BM_DIM"] = str(dim)
+    os.environ["BM_INTER"] = str(inter)
+    os.environ["BM_EXPERTS"] = str(experts)
+    os.environ["BM_TOPK"] = str(topk)
+    os.environ["BM_NGROUP"] = str(ngroup)
+    os.environ["BM_TOPKGROUP"] = str(topkgroup)
+    os.environ["NVSHMEM_SYMMETRIC_SIZE"] = str(14 * 1024**3)  # 14 GB
+    _run_nvshmem(code_path, 8)
 
 @app.function(gpu="A100-40GB:1", image=image, timeout=600)
 def run_benchmark(config: str = "all"):
@@ -143,7 +198,7 @@ def _run_nvshmem(code_path: str, ndevices: int):
     os.environ["C10D_ENABLE_UCC_BACKEND"] = "0"
     os.environ["TORCH_UCC_DISABLE"] = "1"
     os.environ["NVSHMEM_DISABLE_CUDA_VMM"] = "1"
-    os.environ["NVSHMEM_SYMMETRIC_SIZE"] = str(8 * 1024 * 1024 * 1024)  # 8 GB
+    os.environ.setdefault("NVSHMEM_SYMMETRIC_SIZE", str(8 * 1024 * 1024 * 1024))  # 8 GB default
     os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in range(ndevices))
 
     old_ld = os.environ.get("LD_LIBRARY_PATH", "")
