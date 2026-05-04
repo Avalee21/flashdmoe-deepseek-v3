@@ -1,0 +1,16 @@
+﻿__pycache__/
+*.pyc
+.venv/
+venv/
+bin/
+*.o
+*.so
+*.out
+tests/moe_*/*.txt
+!tests/moe_*/config.txt
+!tests/moe_*/config.txt
+tests/moe_*/*.bin
+scaling_logs/
+.vscode/
+.idea/
+.DS_Store
